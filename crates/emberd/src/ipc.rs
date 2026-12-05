@@ -23,14 +23,16 @@ fn peer_uid(stream: &UnixStream) -> Result<u32> {
     if rc == 0 { Ok(uid) } else { Err(Error::Helper(format!("getpeereid 失败：{}", std::io::Error::last_os_error()))) }
 }
 
-pub fn serve(listener: UnixListener, tx: Sender<EngineMsg>, helper_writer: Arc<Mutex<Option<UnixStream>>>) {
+pub fn serve(listener: UnixListener, tx: Sender<EngineMsg>, helper_writer: Arc<Mutex<Option<(u64, UnixStream)>>>) {
+    let genc = Arc::new(std::sync::atomic::AtomicU64::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let Ok(uid) = peer_uid(&stream) else { continue };
         let tx = tx.clone();
         let hw = helper_writer.clone();
         if uid == 0 {
-            std::thread::spawn(move || helper_loop(stream, tx, hw));
+            let g = genc.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            std::thread::spawn(move || helper_loop(stream, tx, hw, g));
         } else {
             // 0700 目录保证非 root 连接者即属主（CLI）。
             std::thread::spawn(move || cli_loop(stream, tx));
@@ -60,17 +62,20 @@ fn write_resp(stream: &UnixStream, resp: &Response) -> std::io::Result<()> {
     s.flush()
 }
 
-fn helper_loop(stream: UnixStream, tx: Sender<EngineMsg>, hw: Arc<Mutex<Option<UnixStream>>>) {
-    // 注册写端（engine 发 SetSleep 用）
+fn helper_loop(stream: UnixStream, tx: Sender<EngineMsg>, hw: Arc<Mutex<Option<(u64, UnixStream)>>>, my_gen: u64) {
+    // 注册写端（engine 发 SetSleep 用），带代际号
     if let Ok(w) = stream.try_clone() {
-        *hw.lock().unwrap() = Some(w);
+        *hw.lock().unwrap() = Some((my_gen, w));
     }
     let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => {
-                *hw.lock().unwrap() = None;
+                // 代际守卫：仅当当前 writer 仍是本连接时才清除（防旧 EOF 清新连接）
+                let mut g = hw.lock().unwrap();
+                if matches!(g.as_ref(), Some((cur, _)) if *cur == my_gen) { *g = None; }
+                drop(g);
                 let _ = tx.send(EngineMsg::HelperEof);
                 return;
             }

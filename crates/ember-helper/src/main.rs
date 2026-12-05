@@ -49,9 +49,13 @@ fn session(stream: UnixStream, exec: &dyn SleepExec) -> Result<(), String> {
     }
 }
 
-fn run(sock: &str, exec: &dyn SleepExec) {
-    // 启动无条件先置 0（重启粘性防护），再进入服务。
+/// 启动无条件先置 0（pmset 重启粘性防护）。独立函数便于真测试。
+fn startup(exec: &dyn SleepExec) {
     let _ = exec.set(false);
+}
+
+fn run(sock: &str, exec: &dyn SleepExec) {
+    startup(exec);
     loop {
         match UnixStream::connect(sock) {
             Ok(stream) => {
@@ -117,10 +121,9 @@ mod tests {
 
     #[test]
     fn startup_sets_zero_first() {
-        // run() 启动序列第一个命令必须是 disablesleep 0（重启粘性防护回归锁）。
-        // 用 mock 验证 set(false) 先于任何连接尝试：直接断言 PmsetExec 启动逻辑顺序。
+        // 真测试：调用 startup()，断言第一个命令是 disablesleep 0（重启粘性防护回归锁）。
         let exec = MockExec { calls: Mutex::new(vec![]) };
-        let _ = exec.set(false); // 模拟 run 的第一步
-        assert_eq!(exec.calls.lock().unwrap()[0], false);
+        startup(&exec);
+        assert_eq!(*exec.calls.lock().unwrap(), vec![false], "启动必须先置 0");
     }
 }

@@ -33,6 +33,12 @@ pub fn read() -> Result<BatteryStatus> {
         .args(["-g", "batt"])
         .output()
         .map_err(|e| Error::Power(format!("pmset -g batt 失败：{e}")))?;
+    if !out.status.success() {
+        return Err(Error::Power(format!(
+            "pmset -g batt 退出码 {:?}：{}", out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
     Ok(parse(&String::from_utf8_lossy(&out.stdout)))
 }
 

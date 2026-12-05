@@ -51,8 +51,12 @@ pub fn subtree_cpu(entries: &[ProcEntry], root: u32) -> f64 {
 }
 
 /// 规则匹配：presence=存在即工作；cpu=子树 CPU 超阈值。返回 (working, 匹配描述)。
+/// IDE 双保险（R5）：即使配置守卫被绕过，运行时也拒绝 IDE 宿主作证。
 pub fn match_rule(entries: &[ProcEntry], rule: &ProcessRule) -> (bool, String) {
     let target = basename(&rule.match_);
+    if crate::config::IDE_HOSTS.contains(&target) {
+        return (false, String::new());
+    }
     let roots: Vec<&ProcEntry> = entries.iter().filter(|e| basename(&e.comm) == target).collect();
     if roots.is_empty() { return (false, String::new()); }
     match rule.mode {
@@ -78,6 +82,12 @@ pub fn read_ps() -> Result<Vec<ProcEntry>> {
         .args(["-axww", "-o", "pid=,ppid=,pcpu=,comm="])
         .output()
         .map_err(|e| Error::Evidence(format!("ps 失败：{e}")))?;
+    if !out.status.success() {
+        return Err(Error::Evidence(format!(
+            "ps 退出码 {:?}：{}", out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
     Ok(parse_ps(&String::from_utf8_lossy(&out.stdout)))
 }
 
@@ -158,6 +168,13 @@ mod tests {
         assert!(match_rule(&e, &r).0);
         let r2 = ProcessRule { match_: "nonexistent".into(), mode: Mode::Presence, threshold_percent: None, subtree: true };
         assert!(!match_rule(&e, &r2).0);
+    }
+    #[test]
+    fn ide_host_runtime_double_guard() {
+        // R5 双保险：即使 IDE 规则漏过配置守卫，运行时 match_rule 也拒绝作证。
+        let e = parse_ps(SAMPLE);
+        let r = ProcessRule { match_: "Qoder".into(), mode: Mode::Presence, threshold_percent: None, subtree: true };
+        assert!(!match_rule(&e, &r).0, "IDE 宿主运行时不得报 Working");
     }
     #[test]
     fn cpu_rule_threshold() {

@@ -25,6 +25,15 @@ fn lease_path(id: &str) -> std::path::PathBuf {
     paths::leases_dir().join(format!("{id}.json"))
 }
 
+/// 幂等续租记录构造：同 id 保留 created_at，刷新 updated_at。提取以便测试。
+fn build_acquire_record(
+    existing: Option<&LeaseRecord>, id: String, tool: String, task: String,
+    ttl: u32, max: u32, now: chrono::DateTime<Utc>,
+) -> LeaseRecord {
+    let created = existing.map(|r| r.created_at).unwrap_or(now);
+    LeaseRecord { id, tool, task, created_at: created, updated_at: now, ttl_seconds: ttl, max_lifetime_seconds: max, state: LeaseState::Active }
+}
+
 fn cmd_status(json: bool) {
     if let Some(Response::State(s)) = rpc(&Request::Status) {
         if json {
@@ -61,15 +70,12 @@ fn cmd_lease(args: &[String]) {
             let id = get("--id").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let tool = get("--tool").unwrap_or_else(|| "unknown".into());
             let task = get("--task").unwrap_or_default();
-            let ttl: u32 = get("--ttl").and_then(|s| s.parse().ok()).unwrap_or(300);
+            let cfg = emberd::config::load(&paths::config_path()).unwrap_or_default();
+            let ttl: u32 = get("--ttl").and_then(|s| s.parse().ok()).unwrap_or(cfg.lease_default_ttl_secs);
             let now = Utc::now();
             // 幂等：同 id 原地续租，保留 created_at
-            let created = lease_io::read_all(&paths::leases_dir()).iter()
-                .find(|r| r.id == id).map(|r| r.created_at).unwrap_or(now);
-            let rec = LeaseRecord {
-                id: id.clone(), tool, task, created_at: created, updated_at: now,
-                ttl_seconds: ttl, max_lifetime_seconds: 86400, state: LeaseState::Active,
-            };
+            let existing = lease_io::read_all(&paths::leases_dir()).into_iter().find(|r| r.id == id);
+            let rec = build_acquire_record(existing.as_ref(), id.clone(), tool, task, ttl, cfg.lease_max_lifetime_secs, now);
             std::fs::create_dir_all(paths::leases_dir()).unwrap();
             lease_io::write_atomic(&lease_path(&id), &rec).unwrap();
             kick();
@@ -78,23 +84,29 @@ fn cmd_lease(args: &[String]) {
         "heartbeat" => {
             let id = get("--id").expect("--id 必填");
             let p = lease_path(&id);
-            if let Ok(mut rec) = serde_json::from_slice::<LeaseRecord>(&std::fs::read(&p).unwrap()) {
-                rec.updated_at = Utc::now();
-                lease_io::write_atomic(&p, &rec).unwrap();
-                kick();
-                println!("lease heartbeat: {id}");
-            } else { eprintln!("lease 不存在: {id}"); }
+            match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
+                Some(mut rec) => {
+                    rec.updated_at = Utc::now();
+                    let _ = lease_io::write_atomic(&p, &rec);
+                    kick();
+                    println!("lease heartbeat: {id}");
+                }
+                None => eprintln!("lease 不存在或损坏（可能已被守护收割）: {id}"),
+            }
         }
         "release" => {
             let id = get("--id").expect("--id 必填");
             let p = lease_path(&id);
-            if let Ok(mut rec) = serde_json::from_slice::<LeaseRecord>(&std::fs::read(&p).unwrap()) {
-                rec.state = LeaseState::Released;
-                rec.updated_at = Utc::now();
-                lease_io::write_atomic(&p, &rec).unwrap();
-                kick();
-                println!("lease released: {id}");
-            } else { eprintln!("lease 不存在: {id}"); }
+            match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
+                Some(mut rec) => {
+                    rec.state = LeaseState::Released;
+                    rec.updated_at = Utc::now();
+                    let _ = lease_io::write_atomic(&p, &rec);
+                    kick();
+                    println!("lease released: {id}");
+                }
+                None => eprintln!("lease 不存在或损坏（可能已被守护收割）: {id}"),
+            }
         }
         "list" => {
             for r in lease_io::read_all(&paths::leases_dir()) {
@@ -128,5 +140,29 @@ fn main() {
         Some("lease") => cmd_lease(&args[1..]),
         Some("doctor") => cmd_doctor(),
         _ => eprintln!("用法：ember status [--json] | on | off | auto | lease <acquire|heartbeat|release|list> | doctor"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn acquire_idempotent_preserves_created_at() {
+        let t1 = Utc.timestamp_opt(1000, 0).unwrap();
+        let t2 = Utc.timestamp_opt(2000, 0).unwrap();
+        let existing = LeaseRecord {
+            id: "s".into(), tool: "qoder".into(), task: "old".into(),
+            created_at: t1, updated_at: t1, ttl_seconds: 300, max_lifetime_seconds: 86400, state: LeaseState::Active,
+        };
+        // 续租：created_at 保留 t1，updated_at 刷新 t2
+        let r = build_acquire_record(Some(&existing), "s".into(), "qoder".into(), "new".into(), 300, 86400, t2);
+        assert_eq!(r.created_at, t1);
+        assert_eq!(r.updated_at, t2);
+        assert_eq!(r.task, "new");
+        // 首次：created_at = now
+        let r2 = build_acquire_record(None, "x".into(), "t".into(), "".into(), 300, 86400, t2);
+        assert_eq!(r2.created_at, t2);
     }
 }
