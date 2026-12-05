@@ -178,10 +178,11 @@ mod tests {
     }
     #[test]
     fn cpu_rule_threshold() {
-        let e = parse_ps(SAMPLE);
-        let r = ProcessRule { match_: "Qoder".into(), mode: Mode::Cpu, threshold_percent: Some(4.0), subtree: true };
-        assert!(match_rule(&e, &r).0); // 4.8 > 4.0
-        let r2 = ProcessRule { match_: "Qoder".into(), mode: Mode::Cpu, threshold_percent: Some(5.0), subtree: true };
-        assert!(!match_rule(&e, &r2).0); // 4.8 < 5.0
+        // 用非 IDE 进程（ffmpeg）：Qoder 等 IDE 宿主已被双保险拒绝。
+        let e = parse_ps(" 100 1 8.0 /usr/bin/ffmpeg\n");
+        let r = ProcessRule { match_: "ffmpeg".into(), mode: Mode::Cpu, threshold_percent: Some(5.0), subtree: true };
+        assert!(match_rule(&e, &r).0); // 8.0 > 5.0
+        let r2 = ProcessRule { match_: "ffmpeg".into(), mode: Mode::Cpu, threshold_percent: Some(9.0), subtree: true };
+        assert!(!match_rule(&e, &r2).0); // 8.0 < 9.0
     }
 }
