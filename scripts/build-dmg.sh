@@ -6,7 +6,7 @@ cargo build --release --workspace
 mkdir -p dist
 APP=dist/EmberBar.app
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS"
-swiftc -O shell/main.swift -o "$APP/Contents/MacOS/EmberBar" \
+swiftc -parse-as-library -O shell/EmberBarApp.swift -o "$APP/Contents/MacOS/EmberBar" \
   -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
