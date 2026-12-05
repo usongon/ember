@@ -1,0 +1,10 @@
+/target
+docs/superpowers/
+.superpowers/
+.idea/
+node_modules/
+.playwright-cli/
+*.tmp
+/shell/build/
+/dist/
+.DS_Store

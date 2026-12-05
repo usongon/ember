@@ -1,0 +1,172 @@
+//! lease TTL 状态机（纯逻辑）+ LeaseSource。
+//! 顺序硬保证：先产出全部 verdict 供引擎求值，再应用写回/删除（skip-grace 依赖 Released verdict）。
+//! 两阶段过期（spec）：Active 超视距→写回 Expired（本 tick 不删）；Released/Expired→即删。
+use crate::evidence::{EvidenceSource, SourceReport};
+use chrono::{DateTime, Duration, Utc};
+use ember_proto::{LeaseRecord, LeaseState, LeaseVerdict, Reason};
+use std::path::PathBuf;
+
+pub struct ReconcileOutput {
+    pub verdicts: Vec<(String, LeaseVerdict)>,
+    pub write_back: Vec<LeaseRecord>,
+    pub delete: Vec<String>,
+}
+
+pub fn reconcile(records: &[LeaseRecord], now: DateTime<Utc>) -> ReconcileOutput {
+    let mut verdicts = Vec::new();
+    let mut write_back = Vec::new();
+    let mut delete = Vec::new();
+    for r in records {
+        match r.state {
+            LeaseState::Active => {
+                let ttl_ok = now < r.updated_at + Duration::seconds(r.ttl_seconds as i64);
+                let max_ok = now < r.created_at + Duration::seconds(r.max_lifetime_seconds as i64);
+                if ttl_ok && max_ok {
+                    verdicts.push((r.id.clone(), LeaseVerdict::Working));
+                } else {
+                    verdicts.push((r.id.clone(), LeaseVerdict::Expired));
+                    let mut e = r.clone();
+                    e.state = LeaseState::Expired;
+                    write_back.push(e); // 两阶段：本 tick 写回，下 tick 以 Expired 读入再删
+                }
+            }
+            LeaseState::Released => {
+                verdicts.push((r.id.clone(), LeaseVerdict::Released));
+                delete.push(r.id.clone());
+            }
+            LeaseState::Expired => {
+                verdicts.push((r.id.clone(), LeaseVerdict::Expired));
+                delete.push(r.id.clone());
+            }
+        }
+    }
+    ReconcileOutput { verdicts, write_back, delete }
+}
+
+pub struct LeaseSource {
+    dir: PathBuf,
+}
+
+impl LeaseSource {
+    pub fn new(dir: PathBuf) -> Self { LeaseSource { dir } }
+    fn path(&self, id: &str) -> PathBuf { self.dir.join(format!("{id}.json")) }
+}
+
+impl EvidenceSource for LeaseSource {
+    fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
+        let records = ember_proto::lease_io::read_all(&self.dir);
+        let out = reconcile(&records, now);
+        // 先从 verdicts 构建报告（顺序硬保证），再应用文件动作。
+        let working = out.verdicts.iter().any(|(_, v)| *v == LeaseVerdict::Working);
+        // explicit_end 仅在「有 Released 且无 Expired 混入」时成立：
+        // Expired 是沉默/崩溃（非显式结束），混入时必须走 grace（spec skip-grace「全部显式结束」）。
+        let released = out.verdicts.iter().any(|(_, v)| *v == LeaseVerdict::Released);
+        let expired = out.verdicts.iter().any(|(_, v)| *v == LeaseVerdict::Expired);
+        let explicit_end = released && !expired;
+        let reasons: Vec<Reason> = records.iter()
+            .filter(|r| out.verdicts.iter().any(|(id, v)| id == &r.id && *v == LeaseVerdict::Working))
+            .map(|r| Reason { source: "lease".into(), tool: r.tool.clone(), task: r.task.clone(), detail: format!("lease {}", r.id) })
+            .collect();
+        for rec in &out.write_back {
+            let _ = ember_proto::lease_io::write_atomic(&self.path(&rec.id), rec);
+        }
+        for id in &out.delete {
+            let _ = ember_proto::lease_io::reap(&self.path(id));
+        }
+        SourceReport { source_id: "lease".into(), working, explicit_end, reasons, warnings: vec![] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn rec(state: LeaseState, created: i64, updated: i64, ttl: u32, max: u32) -> LeaseRecord {
+        LeaseRecord {
+            id: "L".into(), tool: "qoder".into(), task: "t".into(),
+            created_at: Utc.timestamp_opt(created, 0).unwrap(),
+            updated_at: Utc.timestamp_opt(updated, 0).unwrap(),
+            ttl_seconds: ttl, max_lifetime_seconds: max, state,
+        }
+    }
+    fn now(ts: i64) -> DateTime<Utc> { Utc.timestamp_opt(ts, 0).unwrap() }
+
+    #[test]
+    fn active_fresh_is_working() {
+        let out = reconcile(&[rec(LeaseState::Active, 1000, 1000, 300, 86400)], now(1100));
+        assert_eq!(out.verdicts, vec![("L".into(), LeaseVerdict::Working)]);
+        assert!(out.delete.is_empty());
+    }
+    #[test]
+    fn active_ttl_expired_writes_back_not_delete_this_tick() {
+        let out = reconcile(&[rec(LeaseState::Active, 1000, 1000, 300, 86400)], now(1400));
+        assert_eq!(out.verdicts[0].1, LeaseVerdict::Expired);
+        assert_eq!(out.write_back.len(), 1);
+        assert_eq!(out.write_back[0].state, LeaseState::Expired);
+        assert!(out.delete.is_empty(), "两阶段：本 tick 写回，下 tick 再删");
+    }
+    #[test]
+    fn max_lifetime_ceiling_heartbeat_cannot_extend() {
+        let out = reconcile(&[rec(LeaseState::Active, 1000, 90000, 300, 86400)], now(90100));
+        assert_eq!(out.verdicts[0].1, LeaseVerdict::Expired);
+    }
+    #[test]
+    fn released_verdict_then_delete_order() {
+        let out = reconcile(&[rec(LeaseState::Released, 1000, 1000, 300, 86400)], now(1100));
+        assert_eq!(out.verdicts, vec![("L".into(), LeaseVerdict::Released)]);
+        assert_eq!(out.delete, vec!["L"]);
+        assert!(out.write_back.is_empty());
+    }
+    #[test]
+    fn expired_record_reaped() {
+        let out = reconcile(&[rec(LeaseState::Expired, 1000, 1000, 300, 86400)], now(1100));
+        assert_eq!(out.verdicts[0].1, LeaseVerdict::Expired);
+        assert_eq!(out.delete, vec!["L"]);
+    }
+    #[test]
+    fn lease_source_reports_released_before_reap() {
+        let d = std::env::temp_dir().join(format!("ember-lease-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let r = rec(LeaseState::Released, 1000, 1000, 300, 86400);
+        ember_proto::lease_io::write_atomic(&d.join("L.json"), &r).unwrap();
+        let mut src = LeaseSource::new(d.clone());
+        let report = src.evaluate(now(1100));
+        assert!(report.explicit_end, "Released verdict 必须在删文件前进入报告");
+        assert!(!report.working);
+        assert!(!d.join("L.json").exists(), "报告产出后文件已删");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn mixed_released_and_expired_not_explicit_end() {
+        // Major3 修复回归锁：Released 混入 Expired（沉默）→ explicit_end=false，必须走 grace。
+        let d = std::env::temp_dir().join(format!("ember-lease3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut r = rec(LeaseState::Released, 1000, 1000, 300, 86400); r.id = "R".into();
+        let mut e = rec(LeaseState::Expired, 1000, 1000, 300, 86400); e.id = "E".into();
+        ember_proto::lease_io::write_atomic(&d.join("R.json"), &r).unwrap();
+        ember_proto::lease_io::write_atomic(&d.join("E.json"), &e).unwrap();
+        let mut src = LeaseSource::new(d.clone());
+        let report = src.evaluate(now(1100));
+        assert!(!report.working);
+        assert!(!report.explicit_end, "Expired 混入时不得声称显式结束");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn lease_source_working_and_startup_reap_expired() {
+        let d = std::env::temp_dir().join(format!("ember-lease2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut a = rec(LeaseState::Active, 1000, 1000, 300, 86400);
+        a.id = "A".into();
+        let mut e = rec(LeaseState::Expired, 1000, 1000, 300, 86400);
+        e.id = "E".into();
+        ember_proto::lease_io::write_atomic(&d.join("A.json"), &a).unwrap();
+        ember_proto::lease_io::write_atomic(&d.join("E.json"), &e).unwrap();
+        let mut src = LeaseSource::new(d.clone());
+        let report = src.evaluate(now(1100));
+        assert!(report.working);
+        assert!(!d.join("E.json").exists(), "启动 reconcile 清理残留 Expired");
+        assert!(d.join("A.json").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
