@@ -104,6 +104,10 @@ impl ProcessSource {
 
 impl EvidenceSource for ProcessSource {
     fn evaluate(&mut self, _now: chrono::DateTime<chrono::Utc>) -> SourceReport {
+        // 节能：无规则不 spawn ps。
+        if self.rules.is_empty() {
+            return SourceReport { source_id: "process".into(), working: false, explicit_end: false, reasons: vec![], warnings: vec![] };
+        }
         // 故障隔离：ps 失败 → Unknown + warning，不杀求值。
         let entries = match read_ps() {
             Ok(e) => e,

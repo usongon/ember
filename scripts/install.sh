@@ -52,6 +52,7 @@ sudo tee "/Library/LaunchDaemons/$LABEL_HELPER.plist" >/dev/null <<PLIST
   <key>KeepAlive</key><true/>
 </dict></plist>
 PLIST
+sudo launchctl unload "/Library/LaunchDaemons/$LABEL_HELPER.plist" 2>/dev/null || true
 sudo launchctl load "/Library/LaunchDaemons/$LABEL_HELPER.plist"
 
 echo "安装用户级 daemon LaunchAgent..."
@@ -67,6 +68,7 @@ cat > "$USER_HOME/Library/LaunchAgents/$LABEL_DAEMON.plist" <<PLIST
   <key>StandardErrorPath</key><string>$RUNTIME/emberd.log</string>
 </dict></plist>
 PLIST
+launchctl unload "$USER_HOME/Library/LaunchAgents/$LABEL_DAEMON.plist" 2>/dev/null || true
 launchctl load "$USER_HOME/Library/LaunchAgents/$LABEL_DAEMON.plist"
 
 echo "完成。ember status 查看状态；ember doctor 诊断。"

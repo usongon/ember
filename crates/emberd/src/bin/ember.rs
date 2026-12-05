@@ -25,6 +25,11 @@ fn lease_path(id: &str) -> std::path::PathBuf {
     paths::leases_dir().join(format!("{id}.json"))
 }
 
+/// 信任边界验证（ponytail Never cut）：id 不得含路径分隔符/穿越，杜绝写出租约目录。
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
 /// 幂等续租记录构造：同 id 保留 created_at，刷新 updated_at。提取以便测试。
 fn build_acquire_record(
     existing: Option<&LeaseRecord>, id: String, tool: String, task: String,
@@ -50,10 +55,14 @@ fn cmd_status(json: bool) {
     // daemon 不在：回退读快照（标 stale）
     match std::fs::read_to_string(paths::state_path()) {
         Ok(text) => {
-            if json { println!("{text}"); }
-            else {
-                let s: ember_proto::StateSnapshot = serde_json::from_str(&text).unwrap();
-                println!("[stale] daemon 未运行，读快照：状态 {:?} hold={}", s.status, s.hold);
+            if json {
+                println!("{text}");
+                eprintln!("[stale] daemon 未运行，读快照");
+            } else {
+                match serde_json::from_str::<ember_proto::StateSnapshot>(&text) {
+                    Ok(s) => println!("[stale] daemon 未运行，读快照：状态 {:?} hold={}", s.status, s.hold),
+                    Err(_) => println!("[stale] 快照存在但损坏"),
+                }
             }
         }
         Err(_) => println!("daemon 未运行且无快照"),
@@ -68,6 +77,7 @@ fn cmd_lease(args: &[String]) {
     match sub {
         "acquire" => {
             let id = get("--id").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            if !valid_id(&id) { eprintln!("非法 id（不得含 / \\ ..）: {id}"); std::process::exit(1); }
             let tool = get("--tool").unwrap_or_else(|| "unknown".into());
             let task = get("--task").unwrap_or_default();
             let cfg = emberd::config::load(&paths::config_path()).unwrap_or_default();
@@ -83,6 +93,7 @@ fn cmd_lease(args: &[String]) {
         }
         "heartbeat" => {
             let id = get("--id").expect("--id 必填");
+            if !valid_id(&id) { eprintln!("非法 id: {id}"); std::process::exit(1); }
             let p = lease_path(&id);
             match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
                 Some(mut rec) => {
@@ -96,6 +107,7 @@ fn cmd_lease(args: &[String]) {
         }
         "release" => {
             let id = get("--id").expect("--id 必填");
+            if !valid_id(&id) { eprintln!("非法 id: {id}"); std::process::exit(1); }
             let p = lease_path(&id);
             match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
                 Some(mut rec) => {
@@ -134,9 +146,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("status") => cmd_status(args.iter().any(|a| a == "--json")),
-        Some("on") => { println!("{:?}", rpc(&Request::On)); }
-        Some("off") => { println!("{:?}", rpc(&Request::Off)); }
-        Some("auto") => { println!("{:?}", rpc(&Request::Auto)); }
+        Some("on") => match rpc(&Request::On) { Some(Response::Ok) => println!("已保持唤醒"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
+        Some("off") => match rpc(&Request::Off) { Some(Response::Ok) => println!("已释放"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
+        Some("auto") => match rpc(&Request::Auto) { Some(Response::Ok) => println!("已切回自动"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
         Some("lease") => cmd_lease(&args[1..]),
         Some("doctor") => cmd_doctor(),
         _ => eprintln!("用法：ember status [--json] | on | off | auto | lease <acquire|heartbeat|release|list> | doctor"),

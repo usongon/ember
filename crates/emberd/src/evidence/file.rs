@@ -58,7 +58,10 @@ fn walk_files(base: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        // symlink_metadata 不跟随符号链接：跳过 symlink 防目录环栈溢出。
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() { continue; }
+        if meta.is_dir() {
             walk_files(&p, out);
         } else {
             out.push(p);
