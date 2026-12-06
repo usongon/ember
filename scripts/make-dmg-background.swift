@@ -37,14 +37,6 @@ let tAttr: [NSAttributedString.Key: Any] = [
 let ts = title.size(withAttributes: tAttr)
 title.draw(at: NSPoint(x: (W - ts.width) / 2, y: 90), withAttributes: tAttr)
 
-let sub = "打开后点「安装 ember…」，输入一次密码即可" as NSString
-let sAttr: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 12, weight: .regular),
-    .foregroundColor: NSColor(calibratedRed: 0.55, green: 0.62, blue: 0.72, alpha: 1),
-]
-let ss = sub.size(withAttributes: sAttr)
-sub.draw(at: NSPoint(x: (W - ss.width) / 2, y: 62), withAttributes: sAttr)
-
 NSGraphicsContext.restoreGraphicsState()
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "background.png"
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))

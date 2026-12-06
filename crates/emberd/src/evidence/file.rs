@@ -116,13 +116,13 @@ fn agent_label(path: &str) -> &'static str {
 impl EvidenceSource for FileSource {
     fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
         let now_sys: SystemTime = now.into();
+        let mut counts: Vec<(String, usize)> = vec![];
+        let mut reasons = vec![];
         for rule in &self.rules {
             let full = expand_home(&rule.glob);
             let base = static_prefix(&full);
-            let pattern_rel = full.strip_prefix(&base).unwrap_or(Path::new(""));
-            let pattern = pattern_rel.to_string_lossy().to_string();
-            // 路径不存在 = 该 agent 未安装（内置预设常态），静默跳过，不告警。
             if !base.exists() { continue; }
+            let pattern = full.strip_prefix(&base).unwrap_or(Path::new("")).to_string_lossy().to_string();
             let mut files = vec![];
             walk_files(&base, &mut files);
             let window = Duration::from_secs(rule.freshness_window_secs);
@@ -132,17 +132,18 @@ impl EvidenceSource for FileSource {
                 let Ok(meta) = std::fs::metadata(&f) else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
                 if now_sys.duration_since(mtime).map(|d| d <= window).unwrap_or(false) {
-                    // 短路：首个新鲜文件即证明工作，立即返回（省去剩余 walk，节能）。
-                    let detail = f.display().to_string();
-                    return SourceReport {
-                        source_id: "file".into(), working: true, explicit_end: false,
-                        reasons: vec![Reason { source: "file".into(), tool: agent_label(&detail).into(), task: rel, detail }],
-                        warnings: vec![],
-                    };
+                    let name = agent_label(&f.display().to_string()).to_string();
+                    match counts.iter_mut().find(|(n, _)| *n == name) {
+                        Some((_, c)) => *c += 1,
+                        None => counts.push((name.clone(), 1)),
+                    }
+                    if reasons.is_empty() {
+                        reasons.push(Reason { source: "file".into(), tool: name, task: rel, detail: f.display().to_string() });
+                    }
                 }
             }
         }
-        SourceReport { source_id: "file".into(), working: false, explicit_end: false, reasons: vec![], warnings: vec![] }
+        SourceReport { source_id: "file".into(), working: !counts.is_empty(), explicit_end: false, reasons, warnings: vec![], agents: counts }
     }
 }
 

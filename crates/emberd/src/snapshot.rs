@@ -27,7 +27,7 @@ mod tests {
         StateSnapshot {
             tick_at: chrono::Utc.timestamp_opt(1000, 0).unwrap(),
             status, hold: matches!(status, Status::Holding | Status::Grace),
-            reasons: vec![], manual: ManualMode::Auto,
+            reasons: vec![], agents: vec![], manual: ManualMode::Auto,
             battery: BatteryStatus { percent: 80, charging: true, veto: false },
             grace_until: None, desired_disablesleep: false,
             helper: HelperStatus { connected: false, actual: None, last_error: None },

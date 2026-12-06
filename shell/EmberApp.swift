@@ -9,17 +9,17 @@ import AppKit
 let helperPath = "/Library/PrivilegedHelperTools/com.usongon.ember.helper"
 let agentLabel = "com.usongon.ember"
 
-/// shell 单引号转义，杜绝路径注入。
 func shellQuote(_ s: String) -> String {
     "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
 final class Model: ObservableObject {
     @Published var status = "未安装"
+    @Published var stateWord = "未安装"
+    @Published var stateColor = Color.secondary
     @Published var battery = "—"
-    @Published var reasons: [String] = []
-    @Published var warnings: [String] = []
-    @Published var icon = "moon.zzz.fill"
+    @Published var agents: [String] = []
+    @Published var mode = "auto"
     @Published var installed = FileManager.default.fileExists(atPath: helperPath)
     @Published var busy = false
     @Published var message = ""
@@ -39,8 +39,9 @@ final class Model: ObservableObject {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             DispatchQueue.main.async {
                 self.installed = isInstalled
-                self.status = isInstalled ? "启动中" : "未安装"
-                self.icon = isInstalled ? "moon.zzz.fill" : "arrow.down.circle"
+                self.stateWord = isInstalled ? "启动中" : "未安装"
+                self.stateColor = .secondary
+                self.agents = []
             }
             return
         }
@@ -48,21 +49,32 @@ final class Model: ObservableObject {
         let bat = obj["battery"] as? [String: Any]
         let pct = bat?["percent"] as? Int ?? 0
         let charging = bat?["charging"] as? Bool ?? true
-        let rs = (obj["reasons"] as? [[String: Any]] ?? []).map { "[\($0["source"] ?? "")] \($0["tool"] ?? "") \($0["task"] ?? "")" }
-        let ws = obj["warnings"] as? [String] ?? []
+        let manual = obj["manual"] as? String ?? "auto"
+        let agentList = (obj["agents"] as? [[String: Any]] ?? []).map { a -> String in
+            let n = a["sessions"] as? Int ?? 1
+            return "\(a["name"] ?? "") · \(n) 个会话"
+        }
+        let (word, color): (String, Color) = {
+            switch st {
+            case "holding": return ("保持中", .orange)
+            case "grace": return ("宽限", .yellow)
+            case "blocked": return ("低电放行", .red)
+            default: return ("空闲", .secondary)
+            }
+        }()
         DispatchQueue.main.async {
             self.installed = isInstalled
             self.status = st
-            self.battery = "\(pct)% \(charging ? "AC" : "电池")"
-            self.reasons = rs
-            self.warnings = ws
-            switch st {
-            case "holding": self.icon = "flame.fill"
-            case "grace": self.icon = "flame"
-            case "blocked": self.icon = "exclamationmark.triangle.fill"
-            default: self.icon = "moon.zzz.fill"
-            }
+            self.stateWord = word
+            self.stateColor = color
+            self.battery = "\(pct)%\(charging ? "" : " 电池")"
+            self.agents = agentList
+            self.mode = manual
         }
+    }
+
+    func setMode(_ m: String) {
+        run(m == "auto" ? "auto" : m)
     }
 
     func run(_ arg: String) {
@@ -74,7 +86,6 @@ final class Model: ObservableObject {
         refresh()
     }
 
-    /// 经 osascript 弹原生管理员密码框运行内置脚本（root）。
     private func runPrivileged(_ scriptName: String) -> Bool {
         guard let res = Bundle.main.resourcePath else { return false }
         let script = res + "/" + scriptName
@@ -86,7 +97,6 @@ final class Model: ObservableObject {
         catch { return false }
     }
 
-    /// 用户级 LaunchAgent（app 以当前用户直接装，无需 root）。
     private func setupUserAgent(load: Bool) {
         let runtime = home + "/Library/Application Support/ember"
         try? FileManager.default.createDirectory(atPath: runtime + "/leases", withIntermediateDirectories: true)
@@ -113,29 +123,54 @@ final class Model: ObservableObject {
     }
 
     func install() {
-        busy = true; message = "正在安装…"
+        busy = true; message = "安装中…"
         DispatchQueue.global().async { [self] in
             let ok = runPrivileged("install-helper.sh")
             if ok { setupUserAgent(load: true) }
             DispatchQueue.main.async {
                 self.busy = false
-                self.message = ok ? "安装完成" : "安装失败或已取消"
+                self.message = ok ? "" : "安装失败或已取消"
                 self.refresh()
             }
         }
     }
 
     func uninstall() {
-        busy = true; message = "正在卸载…"
+        busy = true; message = "卸载中…"
         DispatchQueue.global().async { [self] in
             self.setupUserAgent(load: false)
             let ok = runPrivileged("uninstall-helper.sh")
             DispatchQueue.main.async {
                 self.busy = false
-                self.message = ok ? "已卸载" : "卸载失败或已取消"
+                self.message = ok ? "" : "卸载失败或已取消"
                 self.refresh()
             }
         }
+    }
+}
+
+/// 分段模式选择：图标+两字，当前生效高亮，hover 有释义。不堆句子。
+struct ModeSegment: View {
+    let value: String
+    let label: String
+    let icon: String
+    let tip: String
+    @ObservedObject var model: Model
+    var selected: Bool { model.mode == value }
+    var body: some View {
+        Button { model.setMode(value) } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 11))
+                Text(label).font(.system(size: 12, weight: selected ? .semibold : .regular))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.accentColor : Color.clear))
+            .foregroundStyle(selected ? Color.white : Color.primary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tip)
     }
 }
 
@@ -144,28 +179,44 @@ struct EmberApp: App {
     @StateObject private var model = Model()
     var body: some Scene {
         MenuBarExtra {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Ember · \(model.status)").font(.headline)
-                if model.installed {
-                    Text("电量 \(model.battery)")
-                    ForEach(model.reasons, id: \.self) { Text($0).font(.caption) }
-                    ForEach(model.warnings, id: \.self) { Text($0).font(.caption).foregroundStyle(.orange) }
-                    Divider()
-                    Button("保持唤醒 (On)") { model.run("on") }
-                    Button("释放 (Off)") { model.run("off") }
-                    Button("自动 (Auto)") { model.run("auto") }
-                    Divider()
-                    Button("卸载 ember") { model.uninstall() }
-                } else {
-                    Text("尚未安装。点击下方按钮，输入一次管理员密码即可。").font(.caption)
-                    Button("安装 ember…") { model.install() }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Ember").font(.headline)
+                    Spacer()
+                    Circle().fill(model.stateColor).frame(width: 7, height: 7)
+                    Text(model.stateWord).font(.subheadline).foregroundStyle(.secondary)
                 }
-                if !model.message.isEmpty { Text(model.message).font(.caption).foregroundStyle(.secondary) }
-                Divider()
-                Button("退出 Ember") { NSApplication.shared.terminate(nil) }
-            }.padding(10).frame(width: 300)
+                if model.installed {
+                    ForEach(model.agents, id: \.self) { a in
+                        Label(a, systemImage: "flame.fill").font(.caption).foregroundStyle(.orange)
+                    }
+                    Label(model.battery, systemImage: "battery.100").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 2) {
+                        ModeSegment(value: "auto", label: "自动", icon: "wand.and.stars", tip: "跟随 agent 自动判断", model: model)
+                        ModeSegment(value: "on", label: "保持", icon: "flame.fill", tip: "强制保持唤醒", model: model)
+                        ModeSegment(value: "off", label: "释放", icon: "moon.zzz.fill", tip: "强制允许休眠", model: model)
+                    }
+                    .padding(2)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.12)))
+                    Divider()
+                    HStack {
+                        Button("卸载") { model.uninstall() }.font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("退出") { NSApplication.shared.terminate(nil) }.font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button(action: { model.install() }) {
+                        Text(model.busy ? "安装中…" : "安装 Ember")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.busy)
+                }
+                if !model.message.isEmpty { Text(model.message).font(.caption).foregroundStyle(.red) }
+            }.padding(12).frame(width: 260)
         } label: {
-            Image(systemName: model.icon)
+            Image(systemName: model.installed ? (model.status == "holding" ? "flame.fill" : "moon.zzz.fill") : "arrow.down.circle")
         }
         .menuBarExtraStyle(.window)
     }

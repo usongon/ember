@@ -116,7 +116,7 @@ mod tests {
     fn params() -> Params { Params { grace: Duration::from_secs(60), battery_threshold: 20, battery_hysteresis: 5 } }
     fn bat(percent: u8, charging: bool) -> BatteryStatus { BatteryStatus { percent, charging, veto: false } }
     fn report(id: &str, working: bool, explicit_end: bool) -> SourceReport {
-        SourceReport { source_id: id.into(), working, explicit_end, reasons: if working { vec![Reason { source: id.into(), tool: "t".into(), task: "k".into(), detail: String::new() }] } else { vec![] }, warnings: vec![] }
+        SourceReport { source_id: id.into(), working, explicit_end, reasons: if working { vec![Reason { source: id.into(), tool: "t".into(), task: "k".into(), detail: String::new() }] } else { vec![] }, warnings: vec![], agents: vec![] }
     }
     fn inputs(evidence: Vec<SourceReport>, manual: ManualMode, battery: BatteryStatus) -> Inputs {
         Inputs { evidence, manual, battery }

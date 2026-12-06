@@ -67,13 +67,20 @@ impl EvidenceSource for LeaseSource {
             .filter(|r| out.verdicts.iter().any(|(id, v)| id == &r.id && *v == LeaseVerdict::Working))
             .map(|r| Reason { source: "lease".into(), tool: r.tool.clone(), task: r.task.clone(), detail: format!("lease {}", r.id) })
             .collect();
+        let mut agents: Vec<(String, usize)> = vec![];
+        for r in records.iter().filter(|r| out.verdicts.iter().any(|(id, v)| id == &r.id && *v == LeaseVerdict::Working)) {
+            match agents.iter_mut().find(|(n, _)| *n == r.tool) {
+                Some((_, c)) => *c += 1,
+                None => agents.push((r.tool.clone(), 1)),
+            }
+        }
         for rec in &out.write_back {
             let _ = ember_proto::lease_io::write_atomic(&self.path(&rec.id), rec);
         }
         for id in &out.delete {
             let _ = ember_proto::lease_io::reap(&self.path(id));
         }
-        SourceReport { source_id: "lease".into(), working, explicit_end, reasons, warnings: vec![] }
+        SourceReport { source_id: "lease".into(), working, explicit_end, reasons, warnings: vec![], agents }
     }
 }
 

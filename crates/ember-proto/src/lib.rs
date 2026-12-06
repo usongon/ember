@@ -48,11 +48,18 @@ pub struct BatteryStatus { pub percent: u8, pub charging: bool, pub veto: bool }
 pub struct HelperStatus { pub connected: bool, pub actual: Option<bool>, pub last_error: Option<String> }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentActivity {
+    pub name: String,
+    pub sessions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub tick_at: DateTime<Utc>,
     pub status: Status,
     pub hold: bool,
     pub reasons: Vec<Reason>,
+    pub agents: Vec<AgentActivity>,
     pub manual: ManualMode,
     pub battery: BatteryStatus,
     pub grace_until: Option<DateTime<Utc>>,

@@ -34,7 +34,7 @@ fn notify(msg: &str) {
 }
 fn idle_snapshot() -> StateSnapshot {
     StateSnapshot {
-        tick_at: Utc::now(), status: Status::Idle, hold: false, reasons: vec![],
+        tick_at: Utc::now(), status: Status::Idle, hold: false, reasons: vec![], agents: vec![],
         manual: ManualMode::Auto, battery: BatteryStatus { percent: 100, charging: true, veto: false },
         grace_until: None, desired_disablesleep: false,
         helper: HelperStatus { connected: false, actual: None, last_error: None }, warnings: vec![],
@@ -223,9 +223,19 @@ fn main() {
         for w in &persistent_warnings {
             if !warnings.contains(w) { warnings.push(w.clone()); }
         }
+        // 按 agent 聚合会话数（file + lease），界面只显示「N 个会话」
+        let mut agents: Vec<AgentActivity> = vec![];
+        for rep in &reports {
+            for (name, n) in &rep.agents {
+                match agents.iter_mut().find(|a| &a.name == name) {
+                    Some(a) => a.sessions += n,
+                    None => agents.push(AgentActivity { name: name.clone(), sessions: *n }),
+                }
+            }
+        }
         current_snap = StateSnapshot {
             tick_at: Utc::now(), status: decision.status, hold: decision.hold,
-            reasons: decision.reasons, manual, battery: bat, grace_until,
+            reasons: decision.reasons, agents, manual, battery: bat, grace_until,
             desired_disablesleep: desired, helper: helper_status.clone(), warnings,
         };
         let _ = snapshot::write_if_changed(&snap_path, &current_snap, &mut last_snap_json);

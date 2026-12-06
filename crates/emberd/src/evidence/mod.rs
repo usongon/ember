@@ -13,11 +13,13 @@ pub struct SourceReport {
     pub explicit_end: bool,
     pub reasons: Vec<Reason>,
     pub warnings: Vec<String>,
+    /// 按 agent 聚合的活跃会话数（供界面显示「N 个会话」，不暴露 source/路径）。
+    pub agents: Vec<(String, usize)>,
 }
 
 impl SourceReport {
     pub fn unknown(source_id: &str) -> Self {
-        SourceReport { source_id: source_id.into(), working: false, explicit_end: false, reasons: vec![], warnings: vec![] }
+        SourceReport { source_id: source_id.into(), working: false, explicit_end: false, reasons: vec![], warnings: vec![], agents: vec![] }
     }
 }
 
