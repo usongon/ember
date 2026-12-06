@@ -1,95 +1,42 @@
 # ember
 
-Keep your Mac awake while AI agents work — lid closed, on battery, no interruptions. The moment a task finishes, normal sleep resumes to save power. **Built-in support for mainstream agents, zero config.**
+**Agents work overnight. Your Mac wakes and sleeps when it should.**
+
+You kick off a long AI task, close the lid, go do something else — and come back to a sleeping Mac with the task dead halfway. ember fixes that: while an agent is working, closing the lid or pulling the power won't put it to sleep. The moment the work ends, it lets go so your Mac sleeps normally instead of draining battery.
 
 [中文](README.md) · [Latest release](https://github.com/usongon/ember/releases/latest)
 
-## Features
+## Install and go
 
-- **Works out of the box** — built-in detection for Claude Code, Codex, Qoder, Antigravity, QwenWork, WorkBuddy and more. Install and it just works, no paths to fill in.
-- **Lid closed, unplugged, uninterrupted** — close the lid or pull the power, agents keep running. Overnight tasks don't break.
-- **Sleeps when idle** — releases the moment work ends, so your Mac sleeps normally and doesn't drain battery.
-- **Low-battery auto-release** — below threshold (default 20%) it restores sleep and notifies you, protecting the battery from running dry.
-- **Menu bar at a glance** — EmberBar shows status, which agent is working, and battery; manual hold/release in one click.
-- **Light and efficient** — built on native macOS capabilities, a few MB resident, very low day-to-day overhead.
-- **Extensible** — add a custom agent with one rule; lease/hooks for precise claims; built-in presets can be disabled individually.
+No setup. Claude Code, Codex, Qoder, QwenWork, Antigravity, WorkBuddy — ember recognizes these mainstream agents out of the box and watches whether they're working.
 
-## Built-in agents
-
-| Agent | Form | Detection |
-|---|---|---|
-| Claude Code | CLI | transcript freshness |
-| Codex | CLI | transcript freshness |
-| Qoder | desktop + CLI | transcript freshness |
-| Antigravity | desktop + CLI (experimental) | transcript freshness |
-| QwenWork | desktop | activity-log freshness |
-| WorkBuddy (Tencent CodeBuddy) | CLI | transcript freshness |
-
-> How it works: agents continuously write session transcripts while working; ember watches their freshness — confirming work even through zero-CPU network waits. Add more agents via custom rules or leases below.
+- **Lid closed, unplugged, still running** — close the lid, pull the power, the task keeps going. Hand off overnight work and forget about it.
+- **Sleeps when done** — releases the moment work stops, so your Mac isn't awake for no reason burning battery.
+- **Backs off when battery runs low** — below 20% it lets the Mac sleep and gives you a heads-up, never runs the battery dry.
+- **One glance at the menu bar** — who's working, how much battery is left, whether to take over manually. All right there.
 
 ## Install
 
-Download `ember-0.0.1-beta.dmg` from [Releases](https://github.com/usongon/ember/releases), open it, then:
+Download [ember-0.0.1-beta.dmg](https://github.com/usongon/ember/releases), open it, run one line:
 
 ```bash
-cd /Volumes/ember*/
-sudo ./install.sh
+cd /Volumes/ember*/ && sudo ./install.sh
 ```
 
-One admin authorization (required for lid-close protection); the daemon auto-starts at login. Menu bar shell: drag `EmberBar.app` to `/Applications`.
+Type your password once (needed for lid-close protection), and it auto-starts from then on. Want the menu bar icon? Drag EmberBar.app into Applications.
 
-The package is unsigned; if macOS reports "damaged" on first open, run once:
+> The package is unsigned. If macOS says "damaged" on first open, just run `xattr -cr /Applications/EmberBar.app`.
 
-```bash
-xattr -cr /Applications/EmberBar.app
-```
+## Tweak if you want
 
-## Configuration
+It works fine without touching anything. The config lives at `~/Library/Application Support/ember/config.toml` and applies as soon as you save — how long idle counts as stopped, how low battery gets before it backs off, which agents to ignore, adding a tool that isn't built in. It's all in there.
 
-**Zero config by default** — built-in presets cover mainstream agents. To adjust, edit `~/Library/Application Support/ember/config.toml` (applies automatically):
+The CLI is handy too: `ember status` to see what's going on, `ember on` / `ember off` to take over, `ember presets` to see what's built in.
 
-```toml
-grace_secs = 60               # grace after work stops; explicit end sleeps immediately
-battery_threshold = 20        # low-battery release threshold %
-disabled_presets = ["workbuddy"]   # disable individual built-in presets
-
-# Custom agent: add a transcript rule
-[[file_rules]]
-glob = "~/.myagent/sessions/**/*.jsonl"
-freshness_window_secs = 180
-
-# Or a process rule (builds/downloads — "running means working")
-[[process_rules]]
-match = "ffmpeg"
-mode = "presence"
-```
-
-**Precise integration (lease/hooks)**: let the agent claim its state explicitly, more accurate than file watching. For Qoder, in hooks:
-
-```bash
-ember lease acquire --tool qoder --id <session-id> --ttl 300   # start/renew
-ember lease release --id <session-id>                          # end
-```
-
-## CLI
-
-```bash
-ember status            # status, which agent is working, battery
-ember presets           # built-in presets and toggles
-ember on | off | auto   # manual hold / release / auto
-ember doctor            # diagnostics
-```
-
-## Build from source
-
-```bash
-git clone https://github.com/usongon/ember.git
-cd ember
-./scripts/install.sh        # requires Rust (2024 edition) + Xcode Command Line Tools
-```
+Build it yourself: `git clone`, then `./scripts/install.sh` (needs Rust and Xcode command line tools).
 
 ## License
 
-[FSL-1.1-ALv2](LICENSE) — free for personal use, internal commercial use, education and research; competing products/services require authorization. Each version converts to Apache 2.0 two years after release.
+[FSL-1.1-ALv2](LICENSE): free for personal, internal company, teaching and research use; building a competing product needs a license. Every version turns into Apache 2.0 two years after release.
 
 Crafted by usong
