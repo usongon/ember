@@ -225,7 +225,7 @@ fn main() {
         }
         // 按 agent 聚合会话数（file + lease），界面只显示「N 个会话」
         let mut agents: Vec<AgentActivity> = vec![];
-        for rep in &reports {
+        for rep in &inputs.evidence {
             for (name, n) in &rep.agents {
                 match agents.iter_mut().find(|a| &a.name == name) {
                     Some(a) => a.sessions += n,
