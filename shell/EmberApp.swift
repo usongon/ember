@@ -258,10 +258,7 @@ final class SettingsModel: ObservableObject {
     @Published var grace = 60
     @Published var presetFresh = 180
     @Published var threshold = 20
-    @Published var hysteresis = 5
     @Published var notify = true
-    @Published var leaseTtl = 300
-    @Published var leaseMax = 86400
     @Published var disabled: Set<String> = []
     @Published var message = ""
 
@@ -284,18 +281,14 @@ final class SettingsModel: ObservableObject {
         grace = obj["grace_secs"] as? Int ?? 60
         presetFresh = obj["preset_freshness_secs"] as? Int ?? 180
         threshold = obj["battery_threshold"] as? Int ?? 20
-        hysteresis = obj["battery_hysteresis"] as? Int ?? 5
         notify = obj["notify"] as? Bool ?? true
-        leaseTtl = obj["lease_default_ttl_secs"] as? Int ?? 300
-        leaseMax = obj["lease_max_lifetime_secs"] as? Int ?? 86400
         disabled = Set(obj["disabled_presets"] as? [String] ?? [])
     }
 
     func save() {
         let patch: [String: Any] = [
             "tick_secs": tick, "grace_secs": grace, "preset_freshness_secs": presetFresh,
-            "battery_threshold": threshold, "battery_hysteresis": hysteresis, "notify": notify,
-            "lease_default_ttl_secs": leaseTtl, "lease_max_lifetime_secs": leaseMax,
+            "battery_threshold": threshold, "notify": notify,
             "disabled_presets": Array(disabled),
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: patch),
@@ -310,15 +303,18 @@ struct SettingsView: View {
         Form {
             Section("通用") {
                 Stepper("检测间隔：\(s.tick) 秒", value: $s.tick, in: 1...30)
-                Stepper("收尾等待：\(s.grace) 秒", value: $s.grace, in: 0...600)
-                Stepper("会话判定窗口：\(s.presetFresh) 秒", value: $s.presetFresh, in: 30...600)
+                    .help("多久检查一次 agent 是否在工作")
+                Stepper("结束后等待：\(s.grace) 秒", value: $s.grace, in: 0...600)
+                    .help("agent 停止后再等多久才休眠")
+                Stepper("会话超时：\(s.presetFresh) 秒", value: $s.presetFresh, in: 30...600)
+                    .help("会话记录多久没更新就认为已结束")
             }
             Section("电池") {
                 Stepper("低电阈值：\(s.threshold)%", value: $s.threshold, in: 5...60)
-                Stepper("恢复回差：\(s.hysteresis)%", value: $s.hysteresis, in: 0...20)
-                Toggle("低电放手时通知", isOn: $s.notify)
+                    .help("电量低于此值且未充电时，放手让 Mac 休眠")
+                Toggle("低电时通知", isOn: $s.notify)
             }
-            Section("内置识别（关掉即不盯该 agent）") {
+            Section("内置 agent") {
                 ForEach(presetList) { p in
                     Toggle(p.label, isOn: Binding(
                         get: { !s.disabled.contains(p.id) },
@@ -326,17 +322,13 @@ struct SettingsView: View {
                     ))
                 }
             }
-            Section("高级") {
-                Stepper("租约默认时长：\(s.leaseTtl) 秒", value: $s.leaseTtl, in: 60...3600)
-                Stepper("租约最长时长：\(s.leaseMax) 秒", value: $s.leaseMax, in: 3600...604800)
-            }
             HStack {
                 Button("保存") { s.save() }.buttonStyle(.borderedProminent)
                 Text(s.message).font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 560)
+        .frame(width: 440, height: 440)
         .onAppear { s.load() }
     }
 }
