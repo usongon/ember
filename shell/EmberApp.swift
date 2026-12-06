@@ -59,7 +59,7 @@ final class Model: ObservableObject {
         let (word, color): (String, Color) = {
             switch st {
             case "holding": return ("保持唤醒", .orange)
-            case "grace": return ("即将休眠", .yellow)
+            case "grace": return ("观察中", .yellow)
             case "blocked": return ("低电休眠", .red)
             default: return ("空闲", .secondary)
             }
@@ -286,6 +286,11 @@ final class SettingsModel: ObservableObject {
     }
 
     func save() {
+        // 自由输入 clamp 到合法范围，避免后端拒绝造成困惑
+        tick = min(max(tick, 1), 30)
+        grace = min(max(grace, 0), 600)
+        presetFresh = min(max(presetFresh, 30), 600)
+        threshold = min(max(threshold, 5), 60)
         let patch: [String: Any] = [
             "tick_secs": tick, "grace_secs": grace, "preset_freshness_secs": presetFresh,
             "battery_threshold": threshold, "notify": notify,
@@ -297,24 +302,42 @@ final class SettingsModel: ObservableObject {
     }
 }
 
+/// 设置行：左标签+info hover，右数值可直接输入（非仅 stepper）。
+struct NumRow: View {
+    let label: String
+    let tip: String
+    let unit: String
+    @Binding var value: Int
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(label)
+            Image(systemName: "info.circle")
+                .foregroundStyle(.secondary)
+                .help(tip)
+            Spacer()
+            TextField("", value: $value, format: .number)
+                .frame(width: 64)
+                .multilineTextAlignment(.trailing)
+                .textFieldStyle(.roundedBorder)
+            Text(unit).foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct SettingsView: View {
     @StateObject private var s = SettingsModel()
     var body: some View {
         Form {
             Section("通用") {
-                Stepper("检测间隔：\(s.tick) 秒", value: $s.tick, in: 1...30)
-                    .help("多久检查一次 agent 是否在工作")
-                Stepper("结束后等待：\(s.grace) 秒", value: $s.grace, in: 0...600)
-                    .help("agent 停止后再等多久才休眠")
-                Stepper("会话超时：\(s.presetFresh) 秒", value: $s.presetFresh, in: 30...600)
-                    .help("会话记录多久没更新就认为已结束")
+                NumRow(label: "检测间隔", tip: "多久检查一次 agent 是否在工作", unit: "秒", value: $s.tick)
+                NumRow(label: "结束后等待", tip: "agent 停止后再等多久才休眠", unit: "秒", value: $s.grace)
+                NumRow(label: "会话超时", tip: "会话记录多久没更新就认为已结束", unit: "秒", value: $s.presetFresh)
             }
             Section("电池") {
-                Stepper("低电阈值：\(s.threshold)%", value: $s.threshold, in: 5...60)
-                    .help("电量低于此值且未充电时，放手让 Mac 休眠")
+                NumRow(label: "低电阈值", tip: "电量低于此值且未充电时，放手让 Mac 休眠", unit: "%", value: $s.threshold)
                 Toggle("低电时通知", isOn: $s.notify)
             }
-            Section("内置 agent") {
+            Section("监控的工具") {
                 ForEach(presetList) { p in
                     Toggle(p.label, isOn: Binding(
                         get: { !s.disabled.contains(p.id) },
@@ -328,7 +351,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 440)
+        .frame(width: 440, height: 420)
         .onAppear { s.load() }
     }
 }
