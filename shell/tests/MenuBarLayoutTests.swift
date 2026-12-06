@@ -26,6 +26,12 @@ private func setFixture(_ status: String, agents: Int = 0) {
     try! JSONSerialization.data(withJSONObject: snapshot).write(to: file, options: .atomic)
 }
 
+private final class ClickProbe: NSView {
+    private(set) var receivedClick = false
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { receivedClick = true }
+}
+
 @MainActor private final class MenuBarLayoutTests: NSObject {
     private var popover: NSPopover?
     private var shortcutMenus = 0
@@ -57,13 +63,13 @@ private func setFixture(_ status: String, agents: Int = 0) {
         return nil
     }
 
-    private func click(right: Bool = false, control: Bool = false) {
-        let button = button!
-        let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+    private func click(in view: NSView? = nil, at location: NSPoint? = nil, right: Bool = false, control: Bool = false) {
+        let target = view ?? button!
+        let point = target.convert(location ?? NSPoint(x: target.bounds.midX, y: target.bounds.midY), to: nil)
         let types: [NSEvent.EventType] = right ? [.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp]
         for type in types {
             let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: control ? [.control] : [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: button.window!.windowNumber,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.window!.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
             NSApp.postEvent(event, atStart: false)
         }
@@ -174,6 +180,40 @@ private func setFixture(_ status: String, agents: Int = 0) {
         await wait(for: "reopened panel") { self.popover?.isShown == true && model.live?.status == "holding" }
         try? await Task.sleep(nanoseconds: 80_000_000)
         checkLayout("reopened")
+        let panelView = popover!.contentViewController!.view
+        var insideMouseUp = false
+        let probe = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
+            if event.window === panelView.window { insideMouseUp = true }
+            return event
+        }!
+        click(in: panelView, at: NSPoint(x: 3, y: 3))
+        await wait(for: "panel to receive inside click") { insideMouseUp }
+        NSEvent.removeMonitor(probe)
+        require(popover!.isShown, "a click inside the panel closed it")
+        click()
+        await wait(for: "second icon click to dismiss") { !self.popover!.isShown }
+        click()
+        await wait(for: "icon to reopen after toggling") { self.popover!.isShown }
+
+        // This panel accepts clicks without taking focus, just like other menu bar utilities.
+        let outside = NSPanel(contentRect: NSRect(x: 40, y: 80, width: 100, height: 50),
+                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        outside.becomesKeyOnlyIfNeeded = true
+        outside.isReleasedWhenClosed = false
+        let destination = ClickProbe(frame: outside.contentView!.bounds)
+        outside.contentView = destination
+        outside.orderFrontRegardless()
+        click(in: destination)
+        await wait(for: "outside click to dismiss and reach its target") {
+            !self.popover!.isShown && destination.receivedClick
+        }
+        outside.close()
+        click()
+        await wait(for: "panel before opening settings") { self.popover!.isShown }
+        host.rootView.openSettings()
+        await wait(for: "settings to replace panel") {
+            !self.popover!.isShown && NSApp.windows.contains { $0.isVisible && $0.title == "Ember 设置" }
+        }
         await checkSettingsIntegrations()
         print("Menu bar layout checks passed")
         exit(0)

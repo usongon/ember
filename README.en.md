@@ -2,7 +2,7 @@
 
 Ember is a Mac menu bar app that keeps your computer awake while tools like Codex or Claude Code are working. You can step away from the keyboard and let a job run. When the work finishes, your usual macOS sleep settings take over.
 
-**[Download Ember from GitHub Releases](https://github.com/usongon/ember/releases)** · Apple silicon, macOS 13 or later · [中文](README.md)
+**[Download Ember 0.0.2.beta](https://github.com/usongon/ember/releases/download/v0.0.2.beta/Ember-0.0.2.beta.dmg)** · Apple silicon, macOS 13 or later · [中文](README.md)
 
 ![Ember showing one active Codex chat and confirming that the job can continue with the lid closed](assets/screenshots/menu.png)
 

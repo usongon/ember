@@ -2,7 +2,7 @@
 
 Ember 是个 Mac 菜单栏小工具。你让 Codex 或 Claude Code 跑长任务时，只要 Ember 检测到它还在工作，就会让 Mac 保持唤醒。你可以离开键盘，让任务接着跑。等任务结束，Mac 什么时候休眠，照常由系统决定。
 
-**[下载已发布的 Ember](https://github.com/usongon/ember/releases)** · 适用于 Apple 芯片、macOS 13 或更高版本 · [English](README.en.md)
+**[下载 Ember 0.0.2.beta](https://github.com/usongon/ember/releases/download/v0.0.2.beta/Ember-0.0.2.beta.dmg)** · 适用于 Apple 芯片、macOS 13 或更高版本 · [English](README.en.md)
 
 ![Ember 菜单栏面板，显示 Codex 正在运行一个会话，合盖后仍可运行](assets/screenshots/menu.png)
 

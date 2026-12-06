@@ -11,6 +11,7 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
     private var settingsWindow: NSWindow?
     private var observation: AnyCancellable?
     private var iconName: String?
+    private var clickMonitors: [Any] = []
 
     static func main() {
         let app = NSApplication.shared
@@ -54,6 +55,35 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
     }
 
     func popoverWillShow(_ notification: Notification) { model.showMenu(true) }
+    func popoverDidShow(_ notification: Notification) {
+        // A status item can show its popover while another app keeps keyboard focus.
+        // Observe mouse-down only while it is visible and let the target handle the click.
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
+            self?.popover.close()
+        }) {
+            clickMonitors.append(monitor)
+        }
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
+            guard let self, let target = event.window, target !== self.item?.button?.window else { return event }
+            // Controls and any child windows opened by the popover belong to the panel.
+            var window: NSWindow? = target
+            while let current = window {
+                if current === self.popover.contentViewController?.view.window { return event }
+                window = current.parent
+            }
+            self.popover.close()
+            return event
+        }) {
+            clickMonitors.append(monitor)
+        }
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        clickMonitors.forEach(NSEvent.removeMonitor)
+        clickMonitors.removeAll()
+    }
+
     func popoverDidClose(_ notification: Notification) { model.showMenu(false) }
 
     @objc private func statusClicked(_ button: NSStatusBarButton) {
