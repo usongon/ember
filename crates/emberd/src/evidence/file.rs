@@ -56,17 +56,30 @@ fn static_prefix(pattern: &Path) -> PathBuf {
     base
 }
 
-fn walk_files(base: &Path, out: &mut Vec<PathBuf>) {
+fn walk_files(base: &Path, pattern: &str, out: &mut Vec<PathBuf>) {
+    let recursive = pattern.contains("**");
+    let (name, tail) = pattern.split_once('/').unwrap_or((pattern, ""));
+    let mut visit = |path: PathBuf, kind: std::fs::FileType| {
+        if kind.is_dir() && (recursive || !tail.is_empty()) {
+            walk_files(&path, if recursive { "**" } else { tail }, out);
+        } else if kind.is_file() && (recursive || tail.is_empty()) {
+            out.push(path);
+        }
+    };
+    // 固定目录和文件直接查找；只在通配符所在层枚举，避免扫描用户的 scratch 仓库。
+    if !recursive && !name.contains('*') {
+        if name.is_empty() || name == "." || name == ".." { return; }
+        let path = base.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            visit(path, meta.file_type());
+        }
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(base) else { return };
-    for e in entries.flatten() {
-        let p = e.path();
-        // symlink_metadata 不跟随符号链接：跳过 symlink 防目录环栈溢出。
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
-        if meta.file_type().is_symlink() { continue; }
-        if meta.is_dir() {
-            walk_files(&p, out);
-        } else {
-            out.push(p);
+    for entry in entries.flatten() {
+        if !recursive && !glob_match(name, &entry.file_name().to_string_lossy()) { continue; }
+        if let Ok(kind) = entry.file_type() {
+            visit(entry.path(), kind);
         }
     }
 }
@@ -104,7 +117,7 @@ pub fn rule_status(rules: &[FileRule], now: DateTime<Utc>) -> Vec<ember_proto::R
         if exists {
             let pattern = full.strip_prefix(&base).unwrap_or(Path::new("")).to_string_lossy().to_string();
             let mut files = vec![];
-            walk_files(&base, &mut files);
+            walk_files(&base, &pattern, &mut files);
             let window = Duration::from_secs(rule.freshness_window_secs);
             for f in files {
                 let rel = f.strip_prefix(&base).unwrap_or(&f).to_string_lossy().to_string();
@@ -147,7 +160,7 @@ impl EvidenceSource for FileSource {
             let ext = glob_ext(&rule.glob);
             let format = Format::for_directory(&base);
             let mut files = vec![];
-            walk_files(&base, &mut files);
+            walk_files(&base, &pattern, &mut files);
             let window = Duration::from_secs(rule.freshness_window_secs);
             for f in files {
                 // 扩展名剪枝：无关文件不 stat（节能）。
@@ -250,6 +263,52 @@ mod tests {
         assert_eq!(agent_label("/Users/x/.qoder/projects/a.jsonl"), "Qoder");
         assert_eq!(agent_label("/Users/x/.codebuddy/projects/a.jsonl"), "WorkBuddy");
         assert_eq!(agent_label("/other/path.jsonl"), "transcript");
+    }
+
+    #[test]
+    fn antigravity_counts_only_primary_conversation_logs() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut rules = crate::presets::builtin_file_rules(&[], 180);
+        for rule in &mut rules {
+            rule.glob = root.join(rule.glob.strip_prefix("~/").unwrap()).display().to_string();
+        }
+        let mut source = FileSource::new(rules);
+        for app in ["antigravity", "antigravity-cli", "antigravity-ide"] {
+            let brain = root.join(".gemini").join(app).join("brain");
+            let chat = brain.join("chat-1");
+            let logs = chat.join(".system_generated/logs");
+            fs::create_dir_all(logs.join("chunks/transcript")).unwrap();
+            fs::create_dir_all(chat.join("scratch/repo")).unwrap();
+            for path in [
+                chat.join("scratch/repo/README.md"),
+                chat.join("scratch/repo/README.en.md"),
+                logs.join("transcript_full.jsonl"),
+                logs.join("chunks/transcript/0.jsonl"),
+            ] {
+                fs::write(path, b"test").unwrap();
+            }
+            assert!(!source.evaluate(Utc::now()).working, "{app}: unrelated files");
+            assert!(!rule_status(&source.rules, Utc::now()).iter().any(|r| r.fresh));
+
+            let primary = logs.join("transcript.jsonl");
+            fs::write(&primary, b"{\"type\":\"USER_INPUT\"}\n").unwrap();
+            fs::create_dir(brain.join("alias")).unwrap();
+            symlink(chat.join(".system_generated"), brain.join("alias/.system_generated")).unwrap();
+            let now = Utc::now();
+            let report = source.evaluate(now);
+            assert!(report.working, "{app}: primary transcript");
+            assert_eq!(report.agents, [("Antigravity".into(), 1)]);
+            assert_eq!(rule_status(&source.rules, now).iter().filter(|r| r.fresh).count(), 1);
+            let other = brain.join("chat-2/.system_generated/logs");
+            fs::create_dir_all(&other).unwrap();
+            fs::copy(&primary, other.join("transcript.jsonl")).unwrap();
+            assert_eq!(source.evaluate(now + chrono::Duration::seconds(11)).agents, [("Antigravity".into(), 2)]);
+            assert!(!source.evaluate(now + chrono::Duration::seconds(181)).working);
+            fs::remove_dir_all(brain).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

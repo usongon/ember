@@ -18,9 +18,9 @@ If you got the DMG from this project's GitHub releases and trust it, click **Don
 
 ## Which tools does it recognize?
 
-Ember supports Claude Code, Codex, Qoder, QwenWork (千问办公) and WorkBuddy CLI. Antigravity support is experimental. You can choose which tools to watch under **自动识别的工具** in Settings.
+Ember supports Claude Code, Codex, Qoder, QwenWork (千问办公) and WorkBuddy CLI. Experimental Antigravity support covers the desktop app, CLI and IDE. You can choose which tools to watch under **自动识别的工具** in Settings.
 
-Automatic detection uses local activity records. A job that runs for a long time without writing anything can go unnoticed. Choose **保持唤醒 1 小时** to keep your Mac awake for an hour, then return to Automatic. For an overnight job, choose **持续保持唤醒** and switch back when you’re done.
+Automatic detection uses local activity records. For example, an Antigravity background task can keep running without updating its conversation log. After three minutes of silence (the default), Ember can lose track of it. Choose **保持唤醒 1 小时** to stay awake for an hour and return to Automatic when the hour is up. For an overnight job, choose **持续保持唤醒** and switch back when you’re done.
 
 ## Running with the lid closed
 

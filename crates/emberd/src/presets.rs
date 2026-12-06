@@ -1,5 +1,5 @@
 //! 内置 agent 预设注册表：开箱即用，默认启用，自动填充 file 源（transcript 新鲜度）。
-//! 路径来源：本机实测（claude/codex/qoder/qwenwork/antigravity）+ 官方文档（workbuddy）。
+//! Antigravity 的路径取自官方 Hooks 文档的 transcriptPath，并经桌面端用户核对。
 //! 可拓展：用户 TOML file_rules/process_rules 照旧 additive；disabled_presets 关个别预设。
 use crate::config::FileRule;
 
@@ -17,9 +17,11 @@ pub const PRESETS: &[Preset] = &[
     Preset { id: "codex", label: "Codex", globs: &["~/.codex/sessions/**/*.jsonl"] },
     Preset { id: "qoder", label: "Qoder", globs: &["~/.qoder/projects/**/*.jsonl"] },
     Preset { id: "qwenwork", label: "千问办公 QwenWork", globs: &["~/Library/Application Support/QwenWorkCN/logs/**/qodercli/*.log"] },
-    // 实验性：目录本机实测存在但为空（未实际使用），产物路径据社区文档，待装后勘定。
-    // IDE 产物在 brain/<id>/*.md；CLI transcript 在 antigravity-cli/brain/**/logs/transcript*.jsonl。
-    Preset { id: "antigravity", label: "Antigravity", globs: &["~/.gemini/antigravity/brain/**/*.md", "~/.gemini/antigravity-cli/brain/**/logs/transcript*.jsonl"] },
+    Preset { id: "antigravity", label: "Antigravity", globs: &[
+        "~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl",
+        "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+        "~/.gemini/antigravity-ide/brain/*/.system_generated/logs/transcript.jsonl",
+    ] },
     // 官方文档确认（.codebuddy 目录结构：projects/ 会话 .jsonl）；仅 CLI，桌面端无据。
     Preset { id: "workbuddy", label: "WorkBuddy (腾讯 CodeBuddy)", globs: &["~/.codebuddy/projects/**/*.jsonl"] },
 ];
@@ -39,8 +41,7 @@ mod tests {
     #[test]
     fn all_presets_enabled_by_default() {
         let rules = builtin_file_rules(&[], 180);
-        // 6 预设，antigravity 2 glob，其余各 1 → 7 条
-        assert_eq!(rules.len(), 7);
+        assert_eq!(rules.len(), PRESETS.iter().map(|preset| preset.globs.len()).sum::<usize>());
         assert!(rules.iter().any(|r| r.glob.contains(".claude/projects")));
         assert!(rules.iter().any(|r| r.glob.contains(".codex/sessions")));
         assert!(rules.iter().any(|r| r.glob.contains(".qoder/projects")));
