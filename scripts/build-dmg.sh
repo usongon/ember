@@ -1,5 +1,5 @@
 #!/bin/bash
-# 构建 0.0.1-beta DMG：EmberBar.app 自带二进制+图形安装器，拖进应用程序打开点安装即可，无需终端。
+# 构建 0.0.1-beta 设计版 DMG：app + Applications 别名 + 引导背景，拖拽安装，无文档 clutter、无终端。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --workspace
@@ -23,15 +23,47 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 PLIST
-# 二进制 + 安装脚本打进 app 包内
 cp target/release/ember target/release/emberd target/release/ember-helper "$APP/Contents/Resources/bin/"
 cp shell/install-helper.sh shell/uninstall-helper.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/uninstall-helper.sh"
-# DMG 只放 app + 文档（图形安装，无终端脚本）
-DMG=dist/dmg
-rm -rf "$DMG"; mkdir -p "$DMG"
-cp -R "$APP" "$DMG/"
-cp README.md README.en.md LICENSE "$DMG/"
-hdiutil create -volname "ember 0.0.1-beta" -srcfolder "$DMG" -ov -format UDZO dist/ember-0.0.1-beta.dmg
+cp LICENSE "$APP/Contents/Resources/LICENSE"   # 许可随 app 分发，不露在 DMG 窗口
+
+# 引导背景
+swiftc -O scripts/make-dmg-background.swift -o dist/mkbg -framework AppKit
+./dist/mkbg dist/background.png
+
+# 读写 DMG → 布局 → 压缩只读
+RW=dist/ember-rw.dmg
+rm -f "$RW" dist/ember-0.0.1-beta.dmg
+hdiutil create -size 20m -fs HFS+ -volname ember -ov "$RW" >/dev/null
+hdiutil attach "$RW" -nobrowse >/dev/null
+MP=/Volumes/ember
+cp -R "$APP" "$MP/"
+ln -s /Applications "$MP/Applications"
+mkdir -p "$MP/.background"
+cp dist/background.png "$MP/.background/background.png"
+
+osascript <<'EOF'
+tell application "Finder"
+  tell disk "ember"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set bounds of container window to {100, 100, 760, 522}
+    set vo to icon view options of container window
+    set arrangement of vo to not arranged
+    set icon size of vo to 96
+    set background picture of vo to file ".background:background.png"
+    set position of item "EmberBar.app" of container window to {160, 210}
+    set position of item "Applications" of container window to {500, 210}
+    close
+  end tell
+end tell
+EOF
+sync
+hdiutil detach "$MP" >/dev/null
+hdiutil convert "$RW" -format UDZO -o dist/ember-0.0.1-beta.dmg >/dev/null
+rm -f "$RW"
 echo "DMG 产物: dist/ember-0.0.1-beta.dmg"
 ls -lh dist/ember-0.0.1-beta.dmg
