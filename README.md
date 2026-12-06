@@ -1,24 +1,33 @@
 # ember
 
-Agent 感知的 macOS 防休眠守护。电量不低且有任务（AI agent / 构建 / 下载）在工作时保持唤醒，闲时正常休眠。断电、合盖均适用。
+让 Mac 在 AI agent 干活时不休眠——合盖、断电都不打断；任务一停，立刻恢复正常休眠省电。**内置主流 agent，装好即用，零配置。**
 
 [English](README.en.md) · [下载最新版](https://github.com/usongon/ember/releases/latest)
 
 ## 功能
 
-- **三种证据源**（可插拔，OR 聚合）：
-  - `lease` — 任务主动声明（最精确）。AI agent 经 hooks/CLI 持有租约，TTL 心跳续租，崩溃自动过期。
-  - `file` — transcript/日志新鲜度（mtime 窗口）。零 CPU 的网络等待也能证明在工作。
-  - `process` — 进程存在 / 子树 CPU 阈值规则（TOML 配置，通用兜底）。
-- **双层防休眠**：闲置休眠用 `caffeinate -i -w`（崩溃即自动释放）；合盖休眠用 root helper 管 `pmset disablesleep`（连接活性看门狗，守护退出即还原）。
-- **电池守卫**：电池供电且低于阈值（默认 20%）自动释放一切、恢复休眠并通知；回差防抖，插电永不触发。
-- **IDE 守卫**：IDE 内嵌 agent（Qoder/Cursor/Code…）的进程证据是误导证据，配置加载期即拒绝并指路 lease/file。
-- **菜单栏壳**（可选）：EmberBar 显示状态/证据/电量，手动 On/Off/Auto。
-- **崩溃安全**：租约 TTL、helper 断连即还原、启动置 0、重启粘性防护、原子写孤儿清扫。
+- **开箱即用** — 内置 Claude Code、Codex、Qoder、Antigravity、千问办公、WorkBuddy 等主流 agent 的检测，装好就生效，不用填任何路径。
+- **合盖断电不打断** — 笔记本合上盖子、拔掉电源，agent 继续跑。长任务过夜不中断。
+- **闲时正常休眠** — 任务一结束立即放手，Mac 该睡就睡，不空耗电池。
+- **低电自动放手** — 电量低于阈值（默认 20%）自动恢复休眠并通知你，绝不把电池跑干。
+- **菜单栏一眼掌握** — EmberBar 显示当前状态、哪个 agent 在干活、电量；手动保持/释放一键切换。
+- **轻量节能** — 基于 macOS 原生能力，常驻内存几 MB，空闲几乎零 CPU。
+- **可拓展** — 自定义 agent 加一条规则即可；支持 lease/hooks 精确声明，内置预设可单独关闭。
+
+## 内置支持的 Agent
+
+| Agent | 形态 | 检测方式 |
+|---|---|---|
+| Claude Code | CLI | 会话记录新鲜度 |
+| Codex | CLI | 会话记录新鲜度 |
+| Qoder | 桌面 + CLI | 会话记录新鲜度 |
+| Antigravity | 桌面 + CLI | 会话记录新鲜度 |
+| 千问办公 QwenWork | 桌面 | 运行日志新鲜度 |
+| WorkBuddy（腾讯 CodeBuddy） | 桌面 + CLI | 会话记录新鲜度 |
+
+> 检测原理：agent 工作时持续写会话记录，ember 监听这些文件的新鲜度——即使在零 CPU 的网络等待中也能确认它在工作。更多 agent 用自定义规则或 lease 接入，见下。
 
 ## 安装
-
-### 下载即用（推荐）
 
 从 [Releases](https://github.com/usongon/ember/releases) 下载 `ember-0.0.1-beta.dmg`，打开后终端执行：
 
@@ -27,84 +36,57 @@ cd /Volumes/ember*/
 sudo ./install.sh
 ```
 
-一次 admin 授权安装 root helper（合盖保护必需），用户级守护随登录自启。菜单栏壳：把 `EmberBar.app` 拖入 `/Applications`。
+一次管理员授权（合盖保护需要），守护随登录自启。菜单栏壳：把 `EmberBar.app` 拖入 `/Applications`。
 
-安装包未做开发者签名，首次打开若提示「已损坏」，执行一次：
+安装包未做开发者签名，首次打开若提示「已损坏」，执行一次即可：
 
 ```bash
 xattr -cr /Applications/EmberBar.app
 ```
 
-### 从源码构建
-
-```bash
-git clone https://github.com/usongon/ember.git
-cd ember
-./scripts/install.sh        # cargo build --release + 安装
-```
-
-要求：Rust（2024 edition）、macOS 13+、Xcode Command Line Tools（菜单栏壳）。
-
 ## 配置
 
-`~/Library/Application Support/ember/config.toml`（修改后自动热重载）：
+**默认零配置**——内置预设已覆盖主流 agent。需要调整时编辑 `~/Library/Application Support/ember/config.toml`（改完自动生效）：
 
 ```toml
-tick_secs = 2                 # 求值周期
-grace_secs = 60               # 证据沉默宽限（显式 release 跳过宽限立即休眠）
-battery_threshold = 20        # 低电阈值 %
-battery_hysteresis = 5        # 回差 %
+grace_secs = 60               # 任务停止后的宽限，显式结束则立即休眠
+battery_threshold = 20        # 低电放手阈值 %
+disabled_presets = ["workbuddy"]   # 关闭个别内置预设
 
-[[process_rules]]
-match = "ffmpeg"              # 进程名（精确 basename）
-mode = "presence"             # presence（存在即工作）| cpu
-
-[[process_rules]]
-match = "cargo"
-mode = "cpu"
-threshold_percent = 5.0       # cpu 模式必填，子树 CPU 超阈值才工作
-
+# 自定义 agent：加一条会话记录规则
 [[file_rules]]
-glob = "~/.claude/projects/**/*.jsonl"
-freshness_window_secs = 120
+glob = "~/.myagent/sessions/**/*.jsonl"
+freshness_window_secs = 180
+
+# 或进程规则（构建/下载等「存在即工作」的工具）
+[[process_rules]]
+match = "ffmpeg"
+mode = "presence"
 ```
 
-> IDE 宿主进程（Qoder/Cursor/Code/Antigravity/Windsurf/Trae/Zed）的 process 规则会被加载期拒绝——请用 lease 或 file 源。
-
-## Qoder 接入（hooks → lease）
-
-在 Qoder hooks 配置中，工作开始事件调用续租、结束事件调用释放：
+**精确接入（lease/hooks）**：让 agent 主动声明工作状态，比文件监听更准。以 Qoder 为例，在 hooks 里：
 
 ```bash
-# 工作开始 / 每次工具调用（幂等续租）
-ember lease acquire --tool qoder --id <session-id> --ttl 300 --task "当前任务"
-# 工作结束
-ember lease release --id <session-id>
+ember lease acquire --tool qoder --id <会话id> --ttl 300   # 开始/续租
+ember lease release --id <会话id>                          # 结束
 ```
-
-`acquire` 写租约文件 + 即时门铃，守护短暂不可用也不阻塞 hook。等待用户权限确认期间持续续租即算工作。其他 agent（Claude Code/Codex 等）同理，或用 file 源监听其 transcript。
 
 ## CLI
 
 ```bash
-ember status [--json]                 # 状态（守护不在时回退快照，标 stale）
-ember on | off | auto                 # 手动覆盖
-ember lease acquire|heartbeat|release|list
-ember doctor                          # 诊断：helper/assertions/config/warnings/leases
+ember status            # 当前状态、哪个 agent 在干活、电量
+ember presets           # 查看内置预设及开关
+ember on | off | auto   # 手动保持 / 释放 / 自动
+ember doctor            # 诊断
 ```
 
-## 工作原理
+## 从源码构建
 
-- 守护 `emberd`（用户级，无 root）每 tick 求值三源 → 纯函数决策 → 管理 caffeinate assertion + 经 socket 通知 root helper 切换 `pmset disablesleep`。
-- 单 unix socket 枢纽：CLI 请求/应答即时；helper 作为 root 客户端连入，连接活性互为看门狗。
-- 文件仅两处：`leases/`（外部写入边界，TTL 崩溃安全）+ `state.json`（边沿触发快照，空闲零写入）。
-- 平台工具替代 FFI：caffeinate(8)/pmset(1)/ps(1)，零 IOKit/sysctl 绑定。
-
-## 已知限制
-
-- 合盖/电池真机行为需在 MacBook 验证（开发机 Mac mini 无盖无电池）。
-- `process` 源 `%cpu` 是 ps 的衰减平均（最长 1 分钟），非瞬时；秒级判断请用 lease。
-- 守护重启瞬间 caffeinate 有短暂 assertion 空窗（安全方向：趋向休眠）。
+```bash
+git clone https://github.com/usongon/ember.git
+cd ember
+./scripts/install.sh        # 需要 Rust（2024 edition）+ Xcode Command Line Tools
+```
 
 ## 许可
 

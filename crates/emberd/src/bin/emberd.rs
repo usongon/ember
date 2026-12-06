@@ -15,14 +15,17 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 fn build_sources(cfg: &Config, leases_dir: &Path) -> Vec<Box<dyn EvidenceSource>> {
+    // 内置预设（默认启用）+ 用户自定义 file 规则 additive 合并
+    let mut file_rules = emberd::presets::builtin_file_rules(&cfg.disabled_presets, cfg.preset_freshness_secs);
+    file_rules.extend(cfg.file_rules.clone());
     vec![
         Box::new(ProcessSource::new(cfg.process_rules.clone())),
-        Box::new(FileSource::new(cfg.file_rules.clone())),
+        Box::new(FileSource::new(file_rules)),
         Box::new(LeaseSource::new(leases_dir.to_path_buf())),
     ]
 }
 fn rules_sig(cfg: &Config) -> String {
-    format!("{:?}|{:?}", cfg.process_rules, cfg.file_rules)
+    format!("{:?}|{:?}|{:?}|{}", cfg.process_rules, cfg.file_rules, cfg.disabled_presets, cfg.preset_freshness_secs)
 }
 fn notify(msg: &str) {
     let _ = std::process::Command::new("/usr/bin/osascript")

@@ -71,11 +71,10 @@ fn walk_files(base: &Path, out: &mut Vec<PathBuf>) {
 
 pub struct FileSource {
     rules: Vec<FileRule>,
-    warned: bool,
 }
 
 impl FileSource {
-    pub fn new(rules: Vec<FileRule>) -> Self { FileSource { rules, warned: false } }
+    pub fn new(rules: Vec<FileRule>) -> Self { FileSource { rules } }
 }
 
 impl EvidenceSource for FileSource {
@@ -83,17 +82,15 @@ impl EvidenceSource for FileSource {
         let now_sys: SystemTime = now.into();
         let mut working = false;
         let mut reasons = vec![];
-        let mut warnings = vec![];
         for rule in &self.rules {
             let full = expand_home(&rule.glob);
             let base = static_prefix(&full);
             let pattern_rel = full.strip_prefix(&base).unwrap_or(Path::new(""));
             let pattern = pattern_rel.to_string_lossy().to_string();
             let mut files = vec![];
+            // 路径不存在 = 该 agent 未安装（内置预设常态），静默跳过，不告警。
             if base.exists() {
                 walk_files(&base, &mut files);
-            } else if !self.warned {
-                warnings.push(format!("[evidence] file 规则路径不存在：{}", base.display()));
             }
             let window = Duration::from_secs(rule.freshness_window_secs);
             for f in files {
@@ -107,8 +104,7 @@ impl EvidenceSource for FileSource {
                 }
             }
         }
-        if !warnings.is_empty() { self.warned = true; }
-        SourceReport { source_id: "file".into(), working, explicit_end: false, reasons, warnings }
+        SourceReport { source_id: "file".into(), working, explicit_end: false, reasons, warnings: vec![] }
     }
 }
 
@@ -151,13 +147,12 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]
-    fn missing_path_warns_once() {
+    fn missing_path_silent_unknown() {
+        // 内置预设覆盖多 agent，未装 agent 路径不存在是常态 → 静默 Unknown，不告警。
         let rule = FileRule { glob: "/nonexistent/ember/path/**/*.jsonl".into(), freshness_window_secs: 120 };
         let mut src = FileSource::new(vec![rule]);
-        let r1 = src.evaluate(Utc::now());
-        assert!(!r1.working);
-        assert_eq!(r1.warnings.len(), 1);
-        let r2 = src.evaluate(Utc::now());
-        assert!(r2.warnings.is_empty(), "警告只首次，不每 tick spam");
+        let r = src.evaluate(Utc::now());
+        assert!(!r.working);
+        assert!(r.warnings.is_empty(), "缺失路径不应告警");
     }
 }

@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 /// IDE 宿主进程名单（R5 配置期守卫）。匹配 basename，大小写敏感按 macOS 实际进程名。
 // shortcut: 名单硬编码, 需要扩展时加 config extra_ide_hosts 项
-pub const IDE_HOSTS: &[&str] = &["Qoder", "Cursor", "Code", "Antigravity", "Windsurf", "Trae", "Zed"];
+pub const IDE_HOSTS: &[&str] = &["Qoder", "Cursor", "Code", "Antigravity", "Windsurf", "Trae", "Zed", "ChatGPT", "QwenWorkCN", "WorkBuddy"];
 
 fn d_tick() -> u64 { 2 }
 fn d_grace() -> u64 { 60 }
@@ -15,6 +15,7 @@ fn d_ttl() -> u32 { 300 }
 fn d_max() -> u32 { 86400 }
 fn d_true() -> bool { true }
 fn d_fresh() -> u64 { 120 }
+fn d_preset_fresh() -> u64 { 180 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +49,10 @@ pub struct Config {
     #[serde(default)] pub file_rules: Vec<FileRule>,
     #[serde(default = "d_ttl")] pub lease_default_ttl_secs: u32,
     #[serde(default = "d_max")] pub lease_max_lifetime_secs: u32,
+    /// 内置 agent 预设新鲜度窗口（秒）；transcript 写入间隔容忍。
+    #[serde(default = "d_preset_fresh")] pub preset_freshness_secs: u64,
+    /// 关闭个别内置预设（id 见 presets::PRESETS，如 "claude"/"workbuddy"）。
+    #[serde(default)] pub disabled_presets: Vec<String>,
 }
 
 impl Default for Config {
@@ -56,6 +61,7 @@ impl Default for Config {
             tick_secs: d_tick(), grace_secs: d_grace(), battery_threshold: d_threshold(),
             battery_hysteresis: d_hyst(), process_rules: vec![], file_rules: vec![],
             lease_default_ttl_secs: d_ttl(), lease_max_lifetime_secs: d_max(),
+            preset_freshness_secs: d_preset_fresh(), disabled_presets: vec![],
         }
     }
 }

@@ -1,24 +1,33 @@
 # ember
 
-Agent-aware macOS sleep-prevention daemon. Stays awake while battery is sufficient and work (AI agents / builds / downloads) is running; sleeps normally when idle. Works on battery and with the lid closed.
+Keep your Mac awake while AI agents work — lid closed, on battery, no interruptions. The moment a task finishes, normal sleep resumes to save power. **Built-in support for mainstream agents, zero config.**
 
 [中文](README.md) · [Latest release](https://github.com/usongon/ember/releases/latest)
 
 ## Features
 
-- **Three pluggable evidence sources** (OR aggregation):
-  - `lease` — explicit claim by the task (most precise). Agents hold a lease via hooks/CLI, heartbeat to renew, auto-expire on crash (TTL).
-  - `file` — transcript/log freshness (mtime window). Proves work even through zero-CPU network waits.
-  - `process` — presence / subtree-CPU threshold rules (TOML, general fallback).
-- **Two-layer sleep prevention**: idle sleep via `caffeinate -i -w` (auto-released on crash); lid-close sleep via a root helper managing `pmset disablesleep` (connection-liveness watchdog, reverts when the daemon exits).
-- **Battery guard**: on battery below threshold (default 20%) releases everything, restores sleep and notifies; hysteresis, never triggers on AC.
-- **IDE guard**: process evidence for IDE-embedded agents (Qoder/Cursor/Code…) is misleading; rejected at config load with guidance to lease/file.
-- **Menu bar shell** (optional): EmberBar shows status/evidence/battery, manual On/Off/Auto.
-- **Crash safety**: lease TTL, helper revert-on-disconnect, startup zero, reboot-stickiness protection, atomic-write orphan sweep.
+- **Works out of the box** — built-in detection for Claude Code, Codex, Qoder, Antigravity, QwenWork, WorkBuddy and more. Install and it just works, no paths to fill in.
+- **Lid closed, unplugged, uninterrupted** — close the lid or pull the power, agents keep running. Overnight tasks don't break.
+- **Sleeps when idle** — releases the moment work ends, so your Mac sleeps normally and doesn't drain battery.
+- **Low-battery auto-release** — below threshold (default 20%) it restores sleep and notifies you, never runs the battery dry.
+- **Menu bar at a glance** — EmberBar shows status, which agent is working, and battery; manual hold/release in one click.
+- **Light and efficient** — built on native macOS capabilities, a few MB resident, near-zero CPU when idle.
+- **Extensible** — add a custom agent with one rule; lease/hooks for precise claims; built-in presets can be disabled individually.
+
+## Built-in agents
+
+| Agent | Form | Detection |
+|---|---|---|
+| Claude Code | CLI | transcript freshness |
+| Codex | CLI | transcript freshness |
+| Qoder | desktop + CLI | transcript freshness |
+| Antigravity | desktop + CLI | transcript freshness |
+| QwenWork | desktop | activity-log freshness |
+| WorkBuddy (Tencent CodeBuddy) | desktop + CLI | transcript freshness |
+
+> How it works: agents continuously write session transcripts while working; ember watches their freshness — confirming work even through zero-CPU network waits. Add more agents via custom rules or leases below.
 
 ## Install
-
-### Download and run (recommended)
 
 Download `ember-0.0.1-beta.dmg` from [Releases](https://github.com/usongon/ember/releases), open it, then:
 
@@ -27,7 +36,7 @@ cd /Volumes/ember*/
 sudo ./install.sh
 ```
 
-One admin authorization installs the root helper (required for lid-close protection); the user-level daemon auto-starts at login. Menu bar shell: drag `EmberBar.app` to `/Applications`.
+One admin authorization (required for lid-close protection); the daemon auto-starts at login. Menu bar shell: drag `EmberBar.app` to `/Applications`.
 
 The package is unsigned; if macOS reports "damaged" on first open, run once:
 
@@ -35,74 +44,49 @@ The package is unsigned; if macOS reports "damaged" on first open, run once:
 xattr -cr /Applications/EmberBar.app
 ```
 
-### Build from source
-
-```bash
-git clone https://github.com/usongon/ember.git
-cd ember
-./scripts/install.sh
-```
-
-Requires Rust (2024 edition), macOS 13+, Xcode Command Line Tools (menu bar shell).
-
 ## Configuration
 
-`~/Library/Application Support/ember/config.toml` (hot-reloaded on change):
+**Zero config by default** — built-in presets cover mainstream agents. To adjust, edit `~/Library/Application Support/ember/config.toml` (applies automatically):
 
 ```toml
-tick_secs = 2
-grace_secs = 60               # silence grace; explicit release skips grace
-battery_threshold = 20
-battery_hysteresis = 5
+grace_secs = 60               # grace after work stops; explicit end sleeps immediately
+battery_threshold = 20        # low-battery release threshold %
+disabled_presets = ["workbuddy"]   # disable individual built-in presets
 
+# Custom agent: add a transcript rule
+[[file_rules]]
+glob = "~/.myagent/sessions/**/*.jsonl"
+freshness_window_secs = 180
+
+# Or a process rule (builds/downloads — "running means working")
 [[process_rules]]
 match = "ffmpeg"
-mode = "presence"             # presence | cpu
-
-[[process_rules]]
-match = "cargo"
-mode = "cpu"
-threshold_percent = 5.0
-
-[[file_rules]]
-glob = "~/.claude/projects/**/*.jsonl"
-freshness_window_secs = 120
+mode = "presence"
 ```
 
-> Process rules for IDE hosts (Qoder/Cursor/Code/Antigravity/Windsurf/Trae/Zed) are rejected at load — use lease or file sources.
-
-## Qoder integration (hooks → lease)
+**Precise integration (lease/hooks)**: let the agent claim its state explicitly, more accurate than file watching. For Qoder, in hooks:
 
 ```bash
-# work start / each tool call (idempotent renew)
-ember lease acquire --tool qoder --id <session-id> --ttl 300 --task "current task"
-# work end
-ember lease release --id <session-id>
+ember lease acquire --tool qoder --id <session-id> --ttl 300   # start/renew
+ember lease release --id <session-id>                          # end
 ```
-
-`acquire` writes the lease file + rings an immediate doorbell; a momentarily unavailable daemon never blocks the hook. Other agents (Claude Code/Codex) work the same way, or use a file source on their transcripts.
 
 ## CLI
 
 ```bash
-ember status [--json]
-ember on | off | auto
-ember lease acquire|heartbeat|release|list
-ember doctor
+ember status            # status, which agent is working, battery
+ember presets           # built-in presets and toggles
+ember on | off | auto   # manual hold / release / auto
+ember doctor            # diagnostics
 ```
 
-## How it works
+## Build from source
 
-- `emberd` (user-level, no root) evaluates the three sources each tick → pure-function decision → manages the caffeinate assertion + tells the root helper over a socket to toggle `pmset disablesleep`.
-- Single unix socket hub: instant CLI request/response; the helper connects as a root client, connection liveness is the mutual watchdog.
-- Files only at two boundaries: `leases/` (foreign-writer, TTL crash safety) + `state.json` (edge-triggered snapshot, zero writes when idle).
-- Platform tools instead of FFI: caffeinate(8)/pmset(1)/ps(1); zero IOKit/sysctl bindings.
-
-## Known limitations
-
-- Lid-close/battery behavior needs verification on a MacBook (dev machine is a Mac mini, no lid/battery).
-- `process` source `%cpu` is ps's decaying average (up to 1 minute), not instantaneous; use lease for second-level decisions.
-- Brief caffeinate assertion gap during daemon restart (safe direction: toward sleep).
+```bash
+git clone https://github.com/usongon/ember.git
+cd ember
+./scripts/install.sh        # requires Rust (2024 edition) + Xcode Command Line Tools
+```
 
 ## License
 

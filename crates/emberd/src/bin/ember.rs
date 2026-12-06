@@ -142,6 +142,17 @@ fn cmd_doctor() {
     }
 }
 
+fn cmd_presets() {
+    let cfg = emberd::config::load(&paths::config_path()).unwrap_or_default();
+    println!("内置 agent 预设（默认启用，transcript 新鲜度检测）：");
+    for p in emberd::presets::PRESETS {
+        let off = cfg.disabled_presets.iter().any(|d| d == p.id);
+        println!("  [{}] {} ({})", if off { "关" } else { "开" }, p.label, p.id);
+        for g in p.globs { println!("        {g}"); }
+    }
+    println!("关闭个别：config.toml 加 disabled_presets = [\"id\"]；自定义 agent：加 [[file_rules]]/[[process_rules]]。");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
@@ -150,8 +161,9 @@ fn main() {
         Some("off") => match rpc(&Request::Off) { Some(Response::Ok) => println!("已释放"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
         Some("auto") => match rpc(&Request::Auto) { Some(Response::Ok) => println!("已切回自动"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
         Some("lease") => cmd_lease(&args[1..]),
+        Some("presets") => cmd_presets(),
         Some("doctor") => cmd_doctor(),
-        _ => eprintln!("用法：ember status [--json] | on | off | auto | lease <acquire|heartbeat|release|list> | doctor"),
+        _ => eprintln!("用法：ember status [--json] | on | off | auto | lease <acquire|heartbeat|release|list> | presets | doctor"),
     }
 }
 
