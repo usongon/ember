@@ -157,6 +157,33 @@ fn cmd_presets() {
     println!("关闭个别：config.toml 加 disabled_presets = [\"id\"]；自定义 agent：加 [[file_rules]]/[[process_rules]]。");
 }
 
+fn cmd_config(args: &[String]) {
+    let path = paths::config_path();
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    match sub {
+        "get" => {
+            let cfg = emberd::config::load(&path).unwrap_or_default();
+            println!("{}", serde_json::to_string(&cfg).unwrap());
+        }
+        "set" => {
+            let json = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).cloned();
+            let Some(json) = json else { eprintln!("用法：ember config set --json '<部分配置>'"); std::process::exit(1); };
+            let cfg = emberd::config::load(&path).unwrap_or_default();
+            let mut base = serde_json::to_value(&cfg).unwrap();
+            let patch: serde_json::Value = match serde_json::from_str(&json) { Ok(v) => v, Err(e) => { eprintln!("JSON 解析失败：{e}"); std::process::exit(1); } };
+            if let (Some(b), Some(p)) = (base.as_object_mut(), patch.as_object()) {
+                for (k, v) in p { b.insert(k.clone(), v.clone()); }
+            }
+            let new: emberd::config::Config = match serde_json::from_value(base) { Ok(c) => c, Err(e) => { eprintln!("配置无效：{e}"); std::process::exit(1); } };
+            match emberd::config::save(&path, &new) {
+                Ok(_) => println!("已保存"),
+                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+            }
+        }
+        _ => eprintln!("用法：ember config get | set --json '<部分配置>'"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
@@ -166,6 +193,7 @@ fn main() {
         Some("auto") => match rpc(&Request::Auto) { Some(Response::Ok) => println!("已切回自动"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
         Some("lease") => cmd_lease(&args[1..]),
         Some("presets") => cmd_presets(),
+        Some("config") => cmd_config(&args[1..]),
         Some("doctor") => cmd_doctor(),
         _ => eprintln!("用法：ember status [--json] | on | off | auto | lease <acquire|heartbeat|release|list> | presets | doctor"),
     }

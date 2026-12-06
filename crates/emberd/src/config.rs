@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -16,12 +16,13 @@ fn d_max() -> u32 { 86400 }
 fn d_true() -> bool { true }
 fn d_fresh() -> u64 { 120 }
 fn d_preset_fresh() -> u64 { 180 }
+fn d_notify() -> bool { true }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode { #[default] Presence, Cpu }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessRule {
     #[serde(rename = "match")]
@@ -33,7 +34,7 @@ pub struct ProcessRule {
     pub subtree: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileRule {
     pub glob: String,
@@ -41,7 +42,7 @@ pub struct FileRule {
     pub freshness_window_secs: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "d_tick")] pub tick_secs: u64,
@@ -56,6 +57,8 @@ pub struct Config {
     #[serde(default = "d_preset_fresh")] pub preset_freshness_secs: u64,
     /// 关闭个别内置预设（id 见 presets::PRESETS，如 "claude"/"workbuddy"）。
     #[serde(default)] pub disabled_presets: Vec<String>,
+    /// 低电放手时是否弹系统通知。
+    #[serde(default = "d_notify")] pub notify: bool,
 }
 
 impl Default for Config {
@@ -64,9 +67,17 @@ impl Default for Config {
             tick_secs: d_tick(), grace_secs: d_grace(), battery_threshold: d_threshold(),
             battery_hysteresis: d_hyst(), process_rules: vec![], file_rules: vec![],
             lease_default_ttl_secs: d_ttl(), lease_max_lifetime_secs: d_max(),
-            preset_freshness_secs: d_preset_fresh(), disabled_presets: vec![],
+            preset_freshness_secs: d_preset_fresh(), disabled_presets: vec![], notify: d_notify(),
         }
     }
+}
+
+/// 保存配置到 TOML（设置窗口经 CLI 调用）。
+pub fn save(path: &Path, cfg: &Config) -> Result<()> {
+    validate(cfg)?;
+    let text = toml::to_string_pretty(cfg).map_err(|e| Error::Config(format!("序列化失败：{e}")))?;
+    std::fs::write(path, text).map_err(|e| Error::Config(format!("写入 {} 失败：{e}", path.display())))?;
+    Ok(())
 }
 
 fn basename(s: &str) -> &str {

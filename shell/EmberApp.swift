@@ -20,6 +20,7 @@ final class Model: ObservableObject {
     @Published var battery = "—"
     @Published var agents: [String] = []
     @Published var mode = "auto"
+    @Published var menuIcon = "arrow.down.circle"
     @Published var installed = FileManager.default.fileExists(atPath: helperPath)
     @Published var busy = false
     @Published var message = ""
@@ -42,6 +43,7 @@ final class Model: ObservableObject {
                 self.stateWord = isInstalled ? "启动中" : "未安装"
                 self.stateColor = .secondary
                 self.agents = []
+                self.menuIcon = isInstalled ? "moon.zzz.fill" : "arrow.down.circle"
             }
             return
         }
@@ -56,9 +58,9 @@ final class Model: ObservableObject {
         }
         let (word, color): (String, Color) = {
             switch st {
-            case "holding": return ("保持中", .orange)
-            case "grace": return ("宽限", .yellow)
-            case "blocked": return ("低电放行", .red)
+            case "holding": return ("保持唤醒", .orange)
+            case "grace": return ("即将休眠", .yellow)
+            case "blocked": return ("低电休眠", .red)
             default: return ("空闲", .secondary)
             }
         }()
@@ -70,6 +72,14 @@ final class Model: ObservableObject {
             self.battery = "\(pct)%\(charging ? "" : " 电池")"
             self.agents = agentList
             self.mode = manual
+            self.menuIcon = {
+                switch st {
+                case "holding": return "flame.fill"
+                case "grace": return "hourglass"
+                case "blocked": return "exclamationmark.triangle.fill"
+                default: return "moon.zzz.fill"
+                }
+            }()
         }
     }
 
@@ -179,6 +189,7 @@ struct ModeSegment: View {
 @main
 struct EmberApp: App {
     @StateObject private var model = Model()
+    @Environment(\.openWindow) private var openWindow
     var body: some Scene {
         MenuBarExtra {
             VStack(alignment: .leading, spacing: 8) {
@@ -202,8 +213,9 @@ struct EmberApp: App {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.12)))
                     Divider()
                     HStack {
-                        Button("卸载") { model.uninstall() }.font(.caption).foregroundStyle(.secondary)
+                        Button("设置…") { openWindow(id: "settings") }.font(.caption)
                         Spacer()
+                        Button("卸载") { model.uninstall() }.font(.caption).foregroundStyle(.secondary)
                         Button("退出") { NSApplication.shared.terminate(nil) }.font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
@@ -218,8 +230,113 @@ struct EmberApp: App {
                 if !model.message.isEmpty { Text(model.message).font(.caption).foregroundStyle(.red) }
             }.padding(12).frame(width: 260)
         } label: {
-            Image(systemName: model.installed ? (model.status == "holding" ? "flame.fill" : "moon.zzz.fill") : "arrow.down.circle")
+            Image(systemName: model.menuIcon)
         }
         .menuBarExtraStyle(.window)
+
+        Window("Ember 设置", id: "settings") {
+            SettingsView()
+        }
+        .windowResizability(.contentSize)
+    }
+}
+
+// MARK: - 中文设置窗口（读写经 ember config CLI，TOML 处理留在 Rust）
+
+struct PresetItem: Identifiable {
+    let id: String
+    let label: String
+}
+let presetList: [PresetItem] = [
+    PresetItem(id: "claude", label: "Claude Code"), PresetItem(id: "codex", label: "Codex"),
+    PresetItem(id: "qoder", label: "Qoder"), PresetItem(id: "qwenwork", label: "千问办公"),
+    PresetItem(id: "antigravity", label: "Antigravity"), PresetItem(id: "workbuddy", label: "WorkBuddy"),
+]
+
+final class SettingsModel: ObservableObject {
+    @Published var tick = 2
+    @Published var grace = 60
+    @Published var presetFresh = 180
+    @Published var threshold = 20
+    @Published var hysteresis = 5
+    @Published var notify = true
+    @Published var leaseTtl = 300
+    @Published var leaseMax = 86400
+    @Published var disabled: Set<String> = []
+    @Published var message = ""
+
+    private func cli(_ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/local/bin/ember")
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do { try p.run(); p.waitUntilExit() } catch { return nil }
+        guard p.terminationStatus == 0 else { return nil }
+        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+    }
+
+    func load() {
+        guard let out = cli(["config", "get"]),
+              let obj = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any] else { return }
+        tick = obj["tick_secs"] as? Int ?? 2
+        grace = obj["grace_secs"] as? Int ?? 60
+        presetFresh = obj["preset_freshness_secs"] as? Int ?? 180
+        threshold = obj["battery_threshold"] as? Int ?? 20
+        hysteresis = obj["battery_hysteresis"] as? Int ?? 5
+        notify = obj["notify"] as? Bool ?? true
+        leaseTtl = obj["lease_default_ttl_secs"] as? Int ?? 300
+        leaseMax = obj["lease_max_lifetime_secs"] as? Int ?? 86400
+        disabled = Set(obj["disabled_presets"] as? [String] ?? [])
+    }
+
+    func save() {
+        let patch: [String: Any] = [
+            "tick_secs": tick, "grace_secs": grace, "preset_freshness_secs": presetFresh,
+            "battery_threshold": threshold, "battery_hysteresis": hysteresis, "notify": notify,
+            "lease_default_ttl_secs": leaseTtl, "lease_max_lifetime_secs": leaseMax,
+            "disabled_presets": Array(disabled),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: patch),
+              let json = String(data: data, encoding: .utf8) else { return }
+        message = cli(["config", "set", "--json", json]) != nil ? "已保存" : "保存失败"
+    }
+}
+
+struct SettingsView: View {
+    @StateObject private var s = SettingsModel()
+    var body: some View {
+        Form {
+            Section("通用") {
+                Stepper("检测间隔：\(s.tick) 秒", value: $s.tick, in: 1...30)
+                Stepper("收尾等待：\(s.grace) 秒", value: $s.grace, in: 0...600)
+                Stepper("会话判定窗口：\(s.presetFresh) 秒", value: $s.presetFresh, in: 30...600)
+            }
+            Section("电池") {
+                Stepper("低电阈值：\(s.threshold)%", value: $s.threshold, in: 5...60)
+                Stepper("恢复回差：\(s.hysteresis)%", value: $s.hysteresis, in: 0...20)
+                Toggle("低电放手时通知", isOn: $s.notify)
+            }
+            Section("内置识别（关掉即不盯该 agent）") {
+                ForEach(presetList) { p in
+                    Toggle(p.label, isOn: Binding(
+                        get: { !s.disabled.contains(p.id) },
+                        set: { on in if on { s.disabled.remove(p.id) } else { s.disabled.insert(p.id) } }
+                    ))
+                }
+            }
+            Section("高级") {
+                Stepper("租约默认时长：\(s.leaseTtl) 秒", value: $s.leaseTtl, in: 60...3600)
+                Stepper("租约最长时长：\(s.leaseMax) 秒", value: $s.leaseMax, in: 3600...604800)
+            }
+            HStack {
+                Button("保存") { s.save() }.buttonStyle(.borderedProminent)
+                Text(s.message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 440, height: 560)
+        .onAppear { s.load() }
     }
 }

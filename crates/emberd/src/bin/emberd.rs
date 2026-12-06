@@ -194,7 +194,7 @@ fn main() {
 
         // 低电通知（边沿触发一次）
         let blocked = decision.status == Status::Blocked;
-        if blocked && !prev_blocked {
+        if blocked && !prev_blocked && cfg.notify {
             notify("电量低于阈值，已释放保持并恢复休眠");
         }
         prev_blocked = blocked;
