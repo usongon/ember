@@ -77,21 +77,29 @@ impl FileSource {
     pub fn new(rules: Vec<FileRule>) -> Self { FileSource { rules } }
 }
 
+/// 从 transcript 路径推断 agent 名（让状态显示「哪个 agent 在干活」）。
+fn agent_label(path: &str) -> &'static str {
+    if path.contains(".claude") { "Claude Code" }
+    else if path.contains(".codex") { "Codex" }
+    else if path.contains(".qoder") { "Qoder" }
+    else if path.contains(".codebuddy") { "WorkBuddy" }
+    else if path.contains("QwenWorkCN") { "千问办公" }
+    else if path.contains("antigravity") { "Antigravity" }
+    else { "transcript" }
+}
+
 impl EvidenceSource for FileSource {
     fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
         let now_sys: SystemTime = now.into();
-        let mut working = false;
-        let mut reasons = vec![];
         for rule in &self.rules {
             let full = expand_home(&rule.glob);
             let base = static_prefix(&full);
             let pattern_rel = full.strip_prefix(&base).unwrap_or(Path::new(""));
             let pattern = pattern_rel.to_string_lossy().to_string();
-            let mut files = vec![];
             // 路径不存在 = 该 agent 未安装（内置预设常态），静默跳过，不告警。
-            if base.exists() {
-                walk_files(&base, &mut files);
-            }
+            if !base.exists() { continue; }
+            let mut files = vec![];
+            walk_files(&base, &mut files);
             let window = Duration::from_secs(rule.freshness_window_secs);
             for f in files {
                 let rel = f.strip_prefix(&base).unwrap_or(&f).to_string_lossy().to_string();
@@ -99,12 +107,17 @@ impl EvidenceSource for FileSource {
                 let Ok(meta) = std::fs::metadata(&f) else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
                 if now_sys.duration_since(mtime).map(|d| d <= window).unwrap_or(false) {
-                    working = true;
-                    reasons.push(Reason { source: "file".into(), tool: "transcript".into(), task: rel.clone(), detail: f.display().to_string() });
+                    // 短路：首个新鲜文件即证明工作，立即返回（省去剩余 walk，节能）。
+                    let detail = f.display().to_string();
+                    return SourceReport {
+                        source_id: "file".into(), working: true, explicit_end: false,
+                        reasons: vec![Reason { source: "file".into(), tool: agent_label(&detail).into(), task: rel, detail }],
+                        warnings: vec![],
+                    };
                 }
             }
         }
-        SourceReport { source_id: "file".into(), working, explicit_end: false, reasons, warnings: vec![] }
+        SourceReport { source_id: "file".into(), working: false, explicit_end: false, reasons: vec![], warnings: vec![] }
     }
 }
 
@@ -145,6 +158,13 @@ mod tests {
         let r2 = src.evaluate(later);
         assert!(!r2.working);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn agent_label_inferred_from_path() {
+        assert_eq!(agent_label("/Users/x/.claude/projects/a.jsonl"), "Claude Code");
+        assert_eq!(agent_label("/Users/x/.qoder/projects/a.jsonl"), "Qoder");
+        assert_eq!(agent_label("/Users/x/.codebuddy/projects/a.jsonl"), "WorkBuddy");
+        assert_eq!(agent_label("/other/path.jsonl"), "transcript");
     }
     #[test]
     fn missing_path_silent_unknown() {

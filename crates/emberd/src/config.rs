@@ -79,6 +79,9 @@ pub fn validate(cfg: &Config) -> Result<()> {
     if cfg.battery_hysteresis > 50 {
         return Err(Error::Config("battery_hysteresis 必须在 0..=50".into()));
     }
+    if cfg.preset_freshness_secs < 1 {
+        return Err(Error::Config("preset_freshness_secs 必须 >= 1（设 0 会废掉全部内置预设）".into()));
+    }
     for r in &cfg.process_rules {
         // regex 前缀未实现（P4 shortcut）：加载期拒绝，杜绝静默 no-op 与 IDE 守卫绕过。
         if r.match_.starts_with("regex:") {
@@ -181,6 +184,13 @@ mod tests {
         // Major2 修复回归锁：regex: 前缀（未实现）必须加载期拒绝，杜绝 IDE 守卫绕过与静默 no-op。
         let e = cfg_with_rule("[[process_rules]]\nmatch = \"regex:Qoder\"\nmode = \"presence\"").unwrap_err();
         assert!(e.to_string().contains("regex"), "{e}");
+    }
+    #[test]
+    fn preset_freshness_window_validated() {
+        let c: Config = toml::from_str("preset_freshness_secs = 0").unwrap();
+        assert!(validate(&c).is_err(), "设 0 会废掉全部预设，须拒绝");
+        let c: Config = toml::from_str("preset_freshness_secs = 180").unwrap();
+        assert!(validate(&c).is_ok());
     }
     #[test]
     fn range_validations() {

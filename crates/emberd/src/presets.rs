@@ -17,9 +17,10 @@ pub const PRESETS: &[Preset] = &[
     Preset { id: "codex", label: "Codex", globs: &["~/.codex/sessions/**/*.jsonl"] },
     Preset { id: "qoder", label: "Qoder", globs: &["~/.qoder/projects/**/*.jsonl"] },
     Preset { id: "qwenwork", label: "千问办公 QwenWork", globs: &["~/Library/Application Support/QwenWorkCN/logs/**/qodercli/*.log"] },
-    // 目录本机实测 ✓，会话文件格式待装后勘定
-    Preset { id: "antigravity", label: "Antigravity", globs: &["~/.gemini/antigravity/conversations/**/*.json", "~/.gemini/antigravity/conversations/**/*.jsonl"] },
-    // 官方文档确认（.codebuddy 目录结构：projects/ 会话 .jsonl）
+    // 实验性：目录本机实测存在但为空（未实际使用），产物路径据社区文档，待装后勘定。
+    // IDE 产物在 brain/<id>/*.md；CLI transcript 在 antigravity-cli/brain/**/logs/transcript*.jsonl。
+    Preset { id: "antigravity", label: "Antigravity", globs: &["~/.gemini/antigravity/brain/**/*.md", "~/.gemini/antigravity-cli/brain/**/logs/transcript*.jsonl"] },
+    // 官方文档确认（.codebuddy 目录结构：projects/ 会话 .jsonl）；仅 CLI，桌面端无据。
     Preset { id: "workbuddy", label: "WorkBuddy (腾讯 CodeBuddy)", globs: &["~/.codebuddy/projects/**/*.jsonl"] },
 ];
 
@@ -45,7 +46,7 @@ mod tests {
         assert!(rules.iter().any(|r| r.glob.contains(".qoder/projects")));
         assert!(rules.iter().any(|r| r.glob.contains(".codebuddy/projects")));
         assert!(rules.iter().any(|r| r.glob.contains("QwenWorkCN")));
-        assert!(rules.iter().any(|r| r.glob.contains("antigravity/conversations")));
+        assert!(rules.iter().any(|r| r.glob.contains("antigravity/brain")));
         assert!(rules.iter().all(|r| r.freshness_window_secs == 180));
     }
     #[test]

@@ -141,7 +141,7 @@ fn main() {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        // 热重载配置；规则变化才重建源（保留 FileSource warned 状态）
+        // 热重载配置；规则/预设配置变化才重建源
         let mut reload_warnings = vec![];
         config::reload_if_changed(&cfg_path, &mut cfg, &mut cfg_mtime, &mut reload_warnings);
         for w in reload_warnings {

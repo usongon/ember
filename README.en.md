@@ -9,9 +9,9 @@ Keep your Mac awake while AI agents work — lid closed, on battery, no interrup
 - **Works out of the box** — built-in detection for Claude Code, Codex, Qoder, Antigravity, QwenWork, WorkBuddy and more. Install and it just works, no paths to fill in.
 - **Lid closed, unplugged, uninterrupted** — close the lid or pull the power, agents keep running. Overnight tasks don't break.
 - **Sleeps when idle** — releases the moment work ends, so your Mac sleeps normally and doesn't drain battery.
-- **Low-battery auto-release** — below threshold (default 20%) it restores sleep and notifies you, never runs the battery dry.
+- **Low-battery auto-release** — below threshold (default 20%) it restores sleep and notifies you, protecting the battery from running dry.
 - **Menu bar at a glance** — EmberBar shows status, which agent is working, and battery; manual hold/release in one click.
-- **Light and efficient** — built on native macOS capabilities, a few MB resident, near-zero CPU when idle.
+- **Light and efficient** — built on native macOS capabilities, a few MB resident, very low day-to-day overhead.
 - **Extensible** — add a custom agent with one rule; lease/hooks for precise claims; built-in presets can be disabled individually.
 
 ## Built-in agents
@@ -21,9 +21,9 @@ Keep your Mac awake while AI agents work — lid closed, on battery, no interrup
 | Claude Code | CLI | transcript freshness |
 | Codex | CLI | transcript freshness |
 | Qoder | desktop + CLI | transcript freshness |
-| Antigravity | desktop + CLI | transcript freshness |
+| Antigravity | desktop + CLI (experimental) | transcript freshness |
 | QwenWork | desktop | activity-log freshness |
-| WorkBuddy (Tencent CodeBuddy) | desktop + CLI | transcript freshness |
+| WorkBuddy (Tencent CodeBuddy) | CLI | transcript freshness |
 
 > How it works: agents continuously write session transcripts while working; ember watches their freshness — confirming work even through zero-CPU network waits. Add more agents via custom rules or leases below.
 
