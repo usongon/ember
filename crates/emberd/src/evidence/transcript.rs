@@ -1,5 +1,7 @@
 //! Read turn boundaries and chat identities without retaining messages or tool output.
-use serde::Deserialize;
+use crate::hooks::HookState;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, de};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -41,6 +43,7 @@ struct Record<'a> {
     session: Option<&'a str>,
     #[serde(rename = "isMeta", default)]
     meta: bool,
+    timestamp: Option<serde_json::Value>,
     #[serde(borrow)]
     payload: Option<Payload<'a>>,
     #[serde(borrow)]
@@ -52,6 +55,7 @@ struct Payload<'a> {
     #[serde(rename = "type")]
     kind: Option<&'a str>,
     id: Option<&'a str>,
+    turn_id: Option<&'a str>,
     parent_thread_id: Option<&'a str>,
     source: Option<serde_json::Value>,
 }
@@ -61,6 +65,52 @@ struct Message<'a> {
     stop_reason: Option<&'a str>,
 }
 
+// Qoder records tool results as user-role messages too. Only project the
+// content type when classifying user rows; discard every content block body.
+fn is_user_prompt(line: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct User {
+        message: Body,
+    }
+    #[derive(Deserialize)]
+    struct Body {
+        #[serde(default)]
+        content: Option<Prompt>,
+    }
+    struct Prompt(bool);
+    impl<'de> Deserialize<'de> for Prompt {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> de::Visitor<'de> for Visitor {
+                type Value = Prompt;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a prompt string or content blocks")
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Prompt, E> {
+                    Ok(Prompt(true))
+                }
+                fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Prompt, A::Error> {
+                    #[derive(Deserialize)]
+                    struct Block<'a> {
+                        #[serde(rename = "type")]
+                        kind: Option<&'a str>,
+                    }
+                    let mut prompt = false;
+                    while let Some(block) = seq.next_element::<Block>()? {
+                        prompt |= matches!(
+                            block.kind,
+                            Some("text" | "image" | "document" | "input_text")
+                        );
+                    }
+                    Ok(Prompt(prompt))
+                }
+            }
+            d.deserialize_any(Visitor)
+        }
+    }
+    serde_json::from_slice::<User>(line).is_ok_and(|u| u.message.content.is_none_or(|c| c.0))
+}
+
 #[derive(Deserialize)]
 struct AntigravityRecord<'a> {
     #[serde(rename = "type")]
@@ -68,6 +118,7 @@ struct AntigravityRecord<'a> {
     source: Option<&'a str>,
     status: Option<&'a str>,
     step_index: Option<u64>,
+    timestamp: Option<serde_json::Value>,
     // May contain JSON escapes. Discard message text after processing this row.
     content: Option<String>,
     tool_calls: Option<Vec<serde::de::IgnoredAny>>,
@@ -89,8 +140,13 @@ enum Activity {
     Finished,
 }
 
+struct Boundary {
+    after: Option<DateTime<Utc>>,
+    turn: Option<String>,
+}
+
 #[derive(Default)]
-struct Transcript {
+pub(super) struct Transcript {
     id: Option<String>,
     parent: Option<String>,
     pending_tasks: HashSet<String>,
@@ -99,15 +155,77 @@ struct Transcript {
     size: u64,
     modified: Option<SystemTime>,
     offset: u64,
+    scanned_at: Option<DateTime<Utc>>,
+    start: Option<Boundary>,
+    end: Option<Boundary>,
+    other_turn_end: Option<Boundary>,
 }
 
 impl Transcript {
+    fn boundary(&self, timestamp: Option<&serde_json::Value>, turn: Option<&str>) -> Boundary {
+        let written = timestamp
+            .and_then(|ts| ts.as_str())
+            .and_then(|ts| ts.parse::<DateTime<Utc>>().ok());
+        // A cold read, replacement or truncation gives no ordering for undated rows.
+        // An append first observed on a later scan comes after the previous scan.
+        Boundary {
+            after: written.or(self.scanned_at),
+            turn: turn.map(str::to_owned),
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub fn active(&self) -> bool {
+        !matches!(self.activity, Activity::Finished | Activity::MetadataOnly)
+    }
+
+    fn later(&self, b: &Boundary, hook: &HookState) -> bool {
+        b.after
+            .is_some_and(|t| t > hook.observed_at && Some(t) <= self.scanned_at)
+    }
+
+    // The rollout can miss a turn-start row entirely. An explicitly identified
+    // abort still ends its own hook turn without touching another rollout turn.
+    fn other_turn_ended(&self, hook: &HookState) -> bool {
+        self.other_turn_end
+            .as_ref()
+            .is_some_and(|b| b.turn == hook.turn_id && self.later(b, hook))
+    }
+
+    pub fn finished(&self, hook: &HookState) -> bool {
+        self.activity == Activity::Finished
+            || self.end.is_some()
+            || (self.other_turn_ended(hook)
+                && !self.start.as_ref().is_some_and(|b| self.later(b, hook)))
+    }
+
+    pub fn supersedes(&self, hook: &HookState) -> bool {
+        if !hook.active {
+            return self.start.as_ref().is_some_and(|b| {
+                self.later(b, hook)
+                    && !matches!((&hook.turn_id, &b.turn), (Some(a), Some(b)) if a == b)
+            });
+        }
+        // Antigravity only records CANCELED as a terminal boundary. A plain
+        // planner reply can leave asynchronous jobs running (fullyIdle=false).
+        self.other_turn_ended(hook)
+            || self.end.as_ref().is_some_and(|b| {
+                self.later(b, hook)
+                    && !matches!((&hook.turn_id, &b.turn), (Some(a), Some(b)) if a != b)
+            })
+    }
+
     fn observe_antigravity(&mut self, row: AntigravityRecord<'_>) {
         let content = row.content.as_deref().unwrap_or_default();
         match (row.source, row.kind, row.status) {
             (Some("USER_EXPLICIT") | None, "USER_INPUT", Some("DONE") | None) => {
                 // Another prompt can arrive while a previously launched command is still running.
                 self.activity = Activity::Working;
+                self.start = Some(self.boundary(row.timestamp.as_ref(), None));
+                self.end = None;
             }
             (Some("SYSTEM_SDK"), "SYSTEM_MESSAGE", _) | (Some("SYSTEM"), "CHECKPOINT", _) => {
                 if self.activity == Activity::Unknown {
@@ -150,6 +268,7 @@ impl Transcript {
             (Some("MODEL"), "PLANNER_RESPONSE", Some("CANCELED")) => {
                 self.pending_tasks.clear();
                 self.activity = Activity::Finished;
+                self.end = Some(self.boundary(row.timestamp.as_ref(), None));
             }
             (Some("MODEL"), "PLANNER_RESPONSE", Some("DONE")) => {
                 self.activity = if row.tool_calls.is_some_and(|calls| !calls.is_empty())
@@ -197,10 +316,33 @@ impl Transcript {
                     }
                     "event_msg" => match payload.kind {
                         Some("task_started" | "turn_started" | "user_message") => {
-                            self.activity = Activity::Working
+                            let turn = payload.turn_id.or_else(|| {
+                                if payload.kind == Some("user_message")
+                                    && self.activity == Activity::Working
+                                {
+                                    self.start.as_ref().and_then(|start| start.turn.as_deref())
+                                } else {
+                                    None
+                                }
+                            });
+                            self.start = Some(self.boundary(row.timestamp.as_ref(), turn));
+                            self.end = None;
+                            self.other_turn_end = None;
+                            self.activity = Activity::Working;
                         }
                         Some("task_complete" | "turn_complete" | "turn_aborted") => {
-                            self.activity = Activity::Finished
+                            let current = self.start.as_ref().and_then(|b| b.turn.as_deref());
+                            if !matches!((current, payload.turn_id), (Some(a), Some(b)) if a != b) {
+                                self.activity = Activity::Finished;
+                                self.end =
+                                    Some(self.boundary(
+                                        row.timestamp.as_ref(),
+                                        payload.turn_id.or(current),
+                                    ));
+                            } else {
+                                self.other_turn_end =
+                                    Some(self.boundary(row.timestamp.as_ref(), payload.turn_id));
+                            }
                         }
                         _ => {}
                     },
@@ -223,17 +365,27 @@ impl Transcript {
                 }
                 match row.kind {
                     "user" if !row.meta && row.message.is_some() => {
-                        self.activity = Activity::Working
+                        if is_user_prompt(line) {
+                            self.start = Some(self.boundary(row.timestamp.as_ref(), None));
+                            self.end = None;
+                        }
+                        self.activity = Activity::Working;
                     }
                     "assistant" => {
                         if let Some(message) = row.message {
                             self.activity = match message.stop_reason {
-                                Some("end_turn" | "stop_sequence") => Activity::Finished,
+                                Some("end_turn" | "stop_sequence") => {
+                                    self.end = Some(self.boundary(row.timestamp.as_ref(), None));
+                                    Activity::Finished
+                                }
                                 _ => Activity::Working,
                             };
                         }
                     }
-                    "result" => self.activity = Activity::Finished,
+                    "result" => {
+                        self.activity = Activity::Finished;
+                        self.end = Some(self.boundary(row.timestamp.as_ref(), None));
+                    }
                     "active-leaf"
                     | "last-prompt"
                     | "runtime-config"
@@ -251,10 +403,17 @@ impl Transcript {
         Ok(())
     }
 
-    fn refresh(&mut self, format: Format, path: &Path, meta: &Metadata) -> io::Result<()> {
+    fn refresh(
+        &mut self,
+        format: Format,
+        path: &Path,
+        meta: &Metadata,
+        now: DateTime<Utc>,
+    ) -> io::Result<()> {
         let modified = meta.modified()?;
         let size = meta.len();
         if self.inode == meta.ino() && self.size == size && self.modified == Some(modified) {
+            self.scanned_at = Some(now);
             return Ok(());
         }
         let mut file = File::open(path)?;
@@ -281,6 +440,7 @@ impl Transcript {
         self.inode = meta.ino();
         self.size = size;
         self.modified = Some(modified);
+        self.scanned_at = Some(now);
         Ok(())
     }
 }
@@ -289,30 +449,55 @@ impl Transcript {
 pub(super) struct Transcripts(HashMap<PathBuf, Transcript>);
 
 impl Transcripts {
+    // Keep an already parsed hook session's cursor while it is quiet. On a
+    // later append we can still order an undated prompt after the old Stop.
+    pub fn checkpoint(
+        &mut self,
+        path: &Path,
+        meta: &Metadata,
+        now: DateTime<Utc>,
+        hooked: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        let Some(log) = self.0.get_mut(path) else {
+            return false;
+        };
+        if !log.id.as_deref().is_some_and(hooked) {
+            return false;
+        }
+        if log.inode == meta.ino() && log.size == meta.len() && log.modified == meta.modified().ok()
+        {
+            log.scanned_at = Some(now);
+        }
+        true
+    }
+
     /// Unrecognized formats retain mtime-based protection.
-    pub fn active_session(
+    pub fn inspect(
         &mut self,
         format: Format,
         path: &Path,
         meta: &Metadata,
-    ) -> Option<String> {
+        now: DateTime<Utc>,
+    ) -> Option<&Transcript> {
         let log = self.0.entry(path.to_owned()).or_default();
-        if log.refresh(format, path, meta).is_err() {
+        if log.refresh(format, path, meta, now).is_err() {
             self.0.remove(path);
-            return Some(path.to_string_lossy().into_owned());
-        }
-        if matches!(log.activity, Activity::Finished | Activity::MetadataOnly) {
             return None;
         }
-        Some(
-            log.id
-                .clone()
-                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-        )
+        self.0.get(path)
     }
 
-    pub fn parents(&self, format: Format, older_files: &[PathBuf]) -> HashMap<String, String> {
+    pub fn parents<'a>(
+        &self,
+        format: Format,
+        older_files: &[PathBuf],
+        active_ids: impl Iterator<Item = &'a str>,
+    ) -> HashMap<String, String> {
         let mut parents = HashMap::new();
+        let mut pending: Vec<_> = active_ids.map(str::to_owned).collect();
+        if pending.len() < 2 {
+            return parents;
+        }
         let mut known = HashSet::new();
         for (path, log) in &self.0 {
             if Format::for_directory(path) != Some(format) {
@@ -325,12 +510,13 @@ impl Transcripts {
                 }
             }
         }
-        let mut pending: Vec<_> = parents.values().cloned().collect();
+        pending.extend(parents.values().cloned());
         while let Some(id) = pending.pop() {
             if !known.insert(id.clone()) {
                 continue;
             }
-            // Read stale logs only when an active descendant refers to them.
+            // An official event can outlive its transcript's freshness window.
+            // Read just the launch record to recover the relationship after a restart.
             let path = older_files.iter().find(|path| match format {
                 Format::Antigravity => antigravity_id(path) == Some(id.as_str()),
                 Format::Codex => path

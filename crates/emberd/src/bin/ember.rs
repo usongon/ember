@@ -164,6 +164,8 @@ fn cmd_doctor() {
         }
         _ => println!("daemon 未运行，无法 doctor"),
     }
+    println!("官方任务事件接入：");
+    integration_status(false);
 }
 
 fn cmd_presets() {
@@ -210,16 +212,62 @@ fn cmd_mode(args: &[String]) {
     }
 }
 
+fn integration_status(json: bool) {
+    use emberd::integrations;
+    let cfg = emberd::config::load(&paths::config_path()).unwrap_or_default();
+    let events = emberd::hooks::read_valid(&paths::runtime_dir(), Utc::now(), cfg.lease_default_ttl_secs);
+    let mut all = serde_json::Map::new();
+    for tool in ["antigravity", "codex", "qoder"] {
+        let last = events.iter().filter(|e| e.tool == tool).map(|e| e.observed_at).max();
+        if json {
+            let status = match integrations::installed(tool) {
+                Ok(installed) => serde_json::json!({"installed": installed, "last_event_at": last}),
+                Err(error) => serde_json::json!({"error": error}),
+            };
+            all.insert(tool.into(), status);
+        } else {
+            println!("{}", integrations::configure(tool, "status").unwrap_or_else(|e| e));
+            if let Some(at) = last { println!("  最近一次收到事件：{at}"); }
+        }
+    }
+    if json { println!("{}", serde_json::Value::Object(all)); }
+}
+
+fn cmd_integrate(args: &[String]) {
+    use emberd::integrations;
+    if matches!(args, [s] if s == "status") || matches!(args, [s, j] if s == "status" && j == "--json") {
+        integration_status(args.len() == 2);
+        return;
+    }
+    let (tool, action) = match args {
+        [tool] => (tool, "install"),
+        [tool, flag] if flag == "--remove" => (tool, "remove"),
+        _ => fail("用法：ember integrate <antigravity|codex|qoder> [--remove] 或 ember integrate status [--json]"),
+    };
+    integrations::configure(tool, action).unwrap_or_else(|e| fail(e));
+    if action == "remove" {
+        emberd::hooks::clear_tool(&paths::runtime_dir(), tool).unwrap_or_else(|e| fail(e));
+        println!("已移除接入。");
+    } else {
+        println!("接入设置已保存。{}", integrations::guidance(tool));
+    }
+    kick();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("status") => cmd_status(&args[1..]),
         Some("on" | "off" | "auto") => cmd_mode(&args),
         Some("lease") => cmd_lease(&args[1..]),
+        Some("hook") => {
+            if let [_, tool] = args.as_slice() { emberd::hooks::run(tool); }
+        }
+        Some("integrate") => cmd_integrate(&args[1..]),
         Some("presets") => cmd_presets(),
         Some("config") => cmd_config(&args[1..]),
         Some("doctor") => cmd_doctor(),
-        _ => fail("用法：ember status [--live] [--json] | on [--for 1h] | off | auto | config get | config set --json '<部分配置>' | lease <acquire|heartbeat|release|list> | presets | doctor"),
+        _ => fail("用法：ember status [--live] [--json] | on [--for 1h] | off | auto | integrate <工具|status> | config get | config set --json '<部分配置>' | lease <acquire|heartbeat|release|list> | presets | doctor"),
     }
 }
 

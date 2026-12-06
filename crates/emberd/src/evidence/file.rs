@@ -1,6 +1,7 @@
-//! file 源：glob + mtime 新鲜度。类型上无 Idle（无写入≠空闲，长网络等待是正常 working）。
+//! 从会话日志和工具事件判断任务状态。按会话合并两种信号，再按主对话计数。
 use crate::config::FileRule;
 use crate::evidence::{EvidenceSource, SourceReport};
+use crate::hooks::HookState;
 use super::transcript::{Format, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
@@ -97,12 +98,16 @@ pub struct FileSource {
     rules: Vec<FileRule>,
     transcripts: Transcripts,
     cached_agents: Vec<(String, usize)>,
+    previous_sessions: BTreeSet<(String, String)>,
+    // Keep a superseded observation retired even after its transcript ages out.
+    superseded: BTreeMap<(String, String), DateTime<Utc>>,
+    had_events: bool,
     last_count_at: Option<DateTime<Utc>>,
 }
 
 impl FileSource {
     pub fn new(rules: Vec<FileRule>) -> Self {
-        FileSource { rules, transcripts: Transcripts::default(), cached_agents: vec![], last_count_at: None }
+        FileSource { rules, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), superseded: BTreeMap::new(), had_events: false, last_count_at: None }
     }
 }
 
@@ -144,10 +149,32 @@ fn agent_label(path: &str) -> &'static str {
 
 impl EvidenceSource for FileSource {
     fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
+        self.evaluate_with_events(now, &[])
+    }
+}
+
+impl FileSource {
+    pub fn evaluate_with_events(&mut self, now: DateTime<Utc>, events: &[HookState]) -> SourceReport {
+        // Resolve evidence per conversation before counting chats or deciding to release sleep.
+        let mut event_by_session = BTreeMap::new();
+        for event in events {
+            let label = match event.tool.as_str() {
+                "antigravity" => "Antigravity",
+                "codex" => "Codex",
+                "qoder" => "Qoder",
+                _ => continue,
+            };
+            event_by_session.insert((label, event.session_id.as_str()), event);
+        }
+        self.superseded.retain(|(name, id), observed| {
+            event_by_session.get(&(name.as_str(), id.as_str())).is_some_and(|event| event.observed_at == *observed)
+        });
+        let mut ended = BTreeSet::new();
         let now_sys: SystemTime = now.into();
-        let need_count = self.cached_agents.is_empty() || self.last_count_at
+        let need_count = !event_by_session.is_empty() || self.had_events || self.cached_agents.is_empty() || self.last_count_at
             .map(|t| (now - t).num_seconds() >= COUNT_INTERVAL_SECS).unwrap_or(true);
-        let mut sessions = Vec::new();
+        self.had_events = !event_by_session.is_empty();
+        let mut sessions = BTreeSet::new();
         let mut recent = HashSet::new();
         let mut older_codex_files = Vec::new();
         let mut older_antigravity_files = Vec::new();
@@ -171,25 +198,41 @@ impl EvidenceSource for FileSource {
                 let Ok(meta) = std::fs::metadata(&f) else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
                 if now_sys.duration_since(mtime).map(|d| d <= window).unwrap_or(false) {
-                    let session = match format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
-                        Some(format) => {
-                            if need_count { recent.insert(f.clone()); }
-                            let Some(id) = self.transcripts.active_session(format, &f, &meta) else { continue };
-                            id
-                        }
-                        None => f.to_string_lossy().into_owned(),
-                    };
-                    working = true;
                     let name = agent_label(&f.display().to_string()).to_string();
+                    let mut parsed = None;
+                    if let Some(format) = format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
+                        if need_count { recent.insert(f.clone()); }
+                        let Some(log) = self.transcripts.inspect(format, &f, &meta, now) else { continue };
+                        // Without an identity a partially written log cannot be
+                        // reconciled with this tool's official session evidence.
+                        if log.id().is_none() && event_by_session.keys().any(|(label, _)| *label == name) { continue; }
+                        parsed = Some(log);
+                    }
+                    let session = parsed.and_then(|log| log.id()).map(str::to_owned).unwrap_or_else(|| f.to_string_lossy().into_owned());
+                    let key = (name, session);
+                    if let Some(event) = event_by_session.get(&(key.0.as_str(), key.1.as_str())) {
+                        if let Some(log) = parsed {
+                            if log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
+                            if !self.superseded.contains_key(&key) { continue; }
+                            if log.finished(event) { ended.insert(key); continue; }
+                        } else {
+                            continue;
+                        }
+                    }
+                    if parsed.is_some_and(|log| !log.active()) { continue; }
+                    working = true;
                     if reasons.is_empty() {
-                        reasons.push(Reason { source: "file".into(), tool: name.clone(), task: rel, detail: f.display().to_string() });
+                        reasons.push(Reason { source: "file".into(), tool: key.0.clone(), task: rel, detail: f.display().to_string() });
                     }
                     if need_count {
-                        sessions.push((name, session));
+                        sessions.insert(key);
                     } else {
                         break; // 只需 working：短路
                     }
                 } else if need_count {
+                    if !event_by_session.is_empty() && self.transcripts.checkpoint(&f, &meta, now, |id| {
+                        event_by_session.contains_key(&(agent_label(&f.to_string_lossy()), id))
+                    }) { recent.insert(f.clone()); }
                     match format {
                         Some(Format::Codex) => older_codex_files.push(f),
                         Some(Format::Antigravity) => older_antigravity_files.push(f),
@@ -199,9 +242,24 @@ impl EvidenceSource for FileSource {
             }
             if !need_count && working { break; }
         }
+        for (&(label, id), event) in &event_by_session {
+            let key = (label.to_owned(), id.to_owned());
+            if self.superseded.contains_key(&key) { continue; }
+            if event.active {
+                working = true;
+                sessions.insert(key);
+                if reasons.is_empty() {
+                    reasons.push(Reason { source: "hook".into(), tool: label.into(), task: id.into(), detail: "任务事件".into() });
+                }
+            } else { ended.insert(key); }
+        }
+        let explicit_end = !working && !self.previous_sessions.is_empty() && self.previous_sessions.is_subset(&ended);
         if need_count {
-            let codex_parents = self.transcripts.parents(Format::Codex, &older_codex_files);
-            let antigravity_parents = self.transcripts.parents(Format::Antigravity, &older_antigravity_files);
+            let active_ids = |tool: &'static str| {
+                sessions.iter().filter_map(move |(name, id)| (name == tool).then_some(id.as_str()))
+            };
+            let codex_parents = self.transcripts.parents(Format::Codex, &older_codex_files, active_ids("Codex"));
+            let antigravity_parents = self.transcripts.parents(Format::Antigravity, &older_antigravity_files, active_ids("Antigravity"));
             let mut chats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for (name, session) in &sessions {
                 let mut root = session.as_str();
@@ -219,20 +277,230 @@ impl EvidenceSource for FileSource {
                 chats.entry(name.clone()).or_default().insert(root.to_owned());
             }
             self.cached_agents = chats.into_iter().map(|(name, ids)| (name, ids.len())).collect();
+            self.previous_sessions = sessions;
             self.transcripts.retain(&recent);
             self.last_count_at = Some(now);
         } else if !working {
             self.cached_agents.clear();
+            self.previous_sessions.clear();
         }
-        // R2 类型约束：file 源只能 Working/Unknown，类型上无 Idle。
-        let verdict = if working { ember_proto::FileVerdict::Working } else { ember_proto::FileVerdict::Unknown };
-        SourceReport { source_id: "file".into(), working: matches!(verdict, ember_proto::FileVerdict::Working), explicit_end: false, reasons, warnings: vec![], agents: self.cached_agents.clone() }
+        SourceReport { source_id: "activity".into(), working, explicit_end, reasons, warnings: vec![], agents: self.cached_agents.clone() }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_codex_turn_and_native_abort_supersede_only_the_matching_hook() {
+        use std::fs;
+        use std::io::Write;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let mut log = fs::File::create(dir.join("chat.jsonl")).unwrap();
+        let mut src = FileSource::new(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", dir.display()),
+            freshness_window_secs: 180,
+        }]);
+        let now = Utc::now() + chrono::Duration::seconds(1);
+        let mut hook = HookState {
+            tool: "codex".into(),
+            session_id: "c".into(),
+            turn_id: Some("first".into()),
+            active: false,
+            observed_at: now,
+        };
+        writeln!(log, r#"{{"type":"session_meta","payload":{{"id":"c"}}}}"#).unwrap();
+        let row = |name, turn| serde_json::json!({"type":"event_msg","payload":{"type":name,"turn_id":turn}});
+        writeln!(log, "{}", row("task_started", "first")).unwrap();
+        let mut tick = |sec, event: &HookState| {
+            src.evaluate_with_events(
+                now + chrono::Duration::seconds(sec),
+                std::slice::from_ref(event),
+            )
+        };
+        assert!(!tick(1, &hook).working);
+        writeln!(log, "{}", row("user_message", "first")).unwrap();
+        assert!(!tick(2, &hook).working, "late row from interrupted turn");
+        writeln!(log, "{}", row("task_started", "second")).unwrap();
+        assert_eq!(tick(3, &hook).agents, [("Codex".into(), 1)]);
+        hook.turn_id = Some("second".into());
+        hook.observed_at = now + chrono::Duration::seconds(4);
+        hook.active = true;
+        assert!(tick(5, &hook).working);
+        writeln!(log, "{}", row("turn_aborted", "first")).unwrap();
+        assert!(tick(6, &hook).working, "late abort from another turn");
+        writeln!(log, "{}", row("turn_aborted", "second")).unwrap();
+        let ended = tick(7, &hook);
+        assert!(!ended.working && ended.explicit_end);
+        // B was visible in the rollout. C has only a hook start followed by a
+        // native abort; the older B identity must not discard C's own abort.
+        hook.turn_id = Some("third".into());
+        hook.observed_at = now + chrono::Duration::seconds(8);
+        assert!(tick(9, &hook).working);
+        writeln!(log, "{}", row("turn_aborted", "third")).unwrap();
+        let ended = tick(10, &hook);
+        assert!(!ended.working && ended.explicit_end);
+        assert!(
+            !tick(300, &hook).working,
+            "stale log must not resurrect the old hook"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qoder_tool_results_and_titles_do_not_restart_a_stopped_conversation() {
+        use std::fs;
+        use std::io::Write;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".qoder/projects/repo");
+        fs::create_dir_all(&dir).unwrap();
+        let mut log = fs::File::create(dir.join("q.jsonl")).unwrap();
+        let mut src = FileSource::new(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", dir.parent().unwrap().display()),
+            freshness_window_secs: 180,
+        }]);
+        let now = Utc::now() + chrono::Duration::seconds(1);
+        let mut hook = HookState {
+            tool: "qoder".into(),
+            session_id: "q".into(),
+            turn_id: None,
+            active: false,
+            observed_at: now,
+        };
+        let mut tick = |sec, event: &HookState| {
+            src.evaluate_with_events(
+                now + chrono::Duration::seconds(sec),
+                std::slice::from_ref(event),
+            )
+        };
+        writeln!(
+            log,
+            r#"{{"type":"user","sessionId":"q","message":{{"role":"user","content":"old"}}}}"#
+        )
+        .unwrap();
+        assert!(!tick(1, &hook).working);
+        writeln!(log, r#"{{"type":"user","sessionId":"q","message":{{"role":"user","content":[{{"type":"tool_result"}}]}}}}"#).unwrap();
+        writeln!(log, r#"{{"type":"ai-title","sessionId":"q"}}"#).unwrap();
+        assert!(!tick(2, &hook).working);
+        writeln!(
+            log,
+            r#"{{"type":"user","sessionId":"q","message":{{"role":"user","content":"new"}}}}"#
+        )
+        .unwrap();
+        assert_eq!(tick(3, &hook).agents, [("Qoder".into(), 1)]);
+        hook.active = true;
+        hook.observed_at = now + chrono::Duration::seconds(4);
+        assert!(tick(5, &hook).working);
+        writeln!(
+            log,
+            r#"{{"type":"result","subtype":"error_during_execution","sessionId":"q"}}"#
+        )
+        .unwrap();
+        let ended = tick(6, &hook);
+        assert!(!ended.working && ended.explicit_end);
+        writeln!(log, r#"{{"type":"user","sessionId":"q","message":{{"content":[{{"type":"tool_result"}}]}}}}"#).unwrap();
+        assert!(!tick(7, &hook).working);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_new_prompt_after_a_quiet_period_and_background_reply() {
+        use std::fs;
+        use std::io::Write;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let brain = root.join(".gemini/antigravity/brain");
+        let dir = brain.join("a/.system_generated/logs");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let mut log = fs::File::create(&path).unwrap();
+        let mut src = FileSource::new(vec![FileRule {
+            glob: format!(
+                "{}/*/.system_generated/logs/transcript.jsonl",
+                brain.display()
+            ),
+            freshness_window_secs: 180,
+        }]);
+        let now = Utc::now() + chrono::Duration::seconds(1);
+        let mut hook = HookState {
+            tool: "antigravity".into(),
+            session_id: "a".into(),
+            turn_id: None,
+            active: false,
+            observed_at: now,
+        };
+        let mut tick = |sec, event: &HookState| {
+            src.evaluate_with_events(
+                now + chrono::Duration::seconds(sec),
+                std::slice::from_ref(event),
+            )
+        };
+        let prompt = r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE"}"#;
+        writeln!(log, "{prompt}").unwrap();
+        assert!(!tick(1, &hook).working);
+        assert!(!tick(200, &hook).working);
+        writeln!(log, "{prompt}").unwrap();
+        log.set_modified((now + chrono::Duration::seconds(201)).into())
+            .unwrap();
+        assert_eq!(tick(202, &hook).agents, [("Antigravity".into(), 1)]);
+        hook.active = true; // Stop(fullyIdle:false)
+        hook.observed_at = now + chrono::Duration::seconds(203);
+        writeln!(
+            log,
+            r#"{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE"}}"#
+        )
+        .unwrap();
+        log.set_modified((now + chrono::Duration::seconds(204)).into())
+            .unwrap();
+        assert_eq!(tick(205, &hook).agents, [("Antigravity".into(), 1)]);
+        writeln!(
+            log,
+            r#"{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"CANCELED"}}"#
+        )
+        .unwrap();
+        log.set_modified((now + chrono::Duration::seconds(206)).into())
+            .unwrap();
+        let ended = tick(207, &hook);
+        assert!(!ended.working && ended.explicit_end);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cold_start_uses_semantic_row_time_instead_of_metadata_mtime() {
+        use std::fs;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".qoder/projects");
+        fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now() + chrono::Duration::seconds(1);
+        let hook = HookState {
+            tool: "qoder".into(),
+            session_id: "q".into(),
+            turn_id: None,
+            active: false,
+            observed_at: now,
+        };
+        for (age, working) in [(-1, false), (1, true)] {
+            let prompt = serde_json::json!({"type":"user","sessionId":"q","timestamp":now + chrono::Duration::seconds(age),
+                "message":{"content":[{"type":"text","text":"hello"}]}});
+            let title = serde_json::json!({"type":"ai-title","sessionId":"q","timestamp":now + chrono::Duration::seconds(2)});
+            fs::write(dir.join("q.jsonl"), format!("{prompt}\n{title}\n")).unwrap();
+            let mut src = FileSource::new(vec![FileRule {
+                glob: format!("{}/**/*.jsonl", dir.display()),
+                freshness_window_secs: 180,
+            }]);
+            assert_eq!(
+                src.evaluate_with_events(
+                    now + chrono::Duration::seconds(3),
+                    std::slice::from_ref(&hook)
+                )
+                .working,
+                working
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn glob_double_star_recursive() {

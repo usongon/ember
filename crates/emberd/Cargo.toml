@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 ember-proto.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 toml.workspace = true
 toml_edit = { version = "0.22", features = ["serde"] }
 thiserror.workspace = true

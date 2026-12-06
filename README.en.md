@@ -2,7 +2,7 @@
 
 Ember is a Mac menu bar app that keeps your computer awake while tools like Codex or Claude Code are working. You can step away from the keyboard and let a job run. When the work finishes, your usual macOS sleep settings take over.
 
-**[Download Ember 0.0.1.beta](https://github.com/usongon/ember/releases/download/v0.0.1.beta/Ember-0.0.1.beta.dmg)** · Apple silicon, macOS 13 or later · [中文](README.md)
+**[Download Ember from GitHub Releases](https://github.com/usongon/ember/releases)** · Apple silicon, macOS 13 or later · [中文](README.md)
 
 ![Ember showing one active Codex chat and confirming that the job can continue with the lid closed](assets/screenshots/menu.png)
 
@@ -18,9 +18,19 @@ If you got the DMG from this project's GitHub releases and trust it, click **Don
 
 ## Which tools does it recognize?
 
-Ember supports Claude Code, Codex, Qoder, QwenWork (千问办公) and WorkBuddy CLI. Experimental Antigravity support covers the desktop app, CLI and IDE. You can choose which tools to watch under **自动识别的工具** in Settings.
+Ember supports Claude Code, Codex, Qoder, QwenWork (千问办公), WorkBuddy CLI, and the Antigravity desktop app, CLI and IDE. You can choose which tools to watch under **自动识别的工具** in Settings.
 
-Automatic detection uses local activity records. For example, an Antigravity background task can keep running without updating its conversation log. After three minutes of silence (the default), Ember can lose track of it. Choose **保持唤醒 1 小时** to stay awake for an hour and return to Automatic when the hour is up. For an overnight job, choose **持续保持唤醒** and switch back when you’re done.
+By default Ember follows local conversation logs. It recognizes Antigravity’s final replies and cancellations, and keeps the Mac awake if a reply arrives while a background command is still running. After three minutes without a log update (the default), Ember can lose track of a job.
+
+## Receive task events directly
+
+Starting with 0.0.2.beta, Antigravity, Codex and Qoder can notify Ember directly. In Ember Settings, expand **任务开始和结束时通知 Ember** and click **接入** next to the tool. This adds Ember’s command to that tool’s user configuration. A conversation seen in both a hook and a log counts once.
+
+- **Codex** — Review and trust Ember’s commands in the CLI’s `/hooks` menu or the desktop Hooks settings.
+- **Qoder** — Restart the IDE to load the changes. In the CLI, run `/hooks` from a trusted working directory to check.
+- **Antigravity** — Check that Ember is enabled under Customizations → Installed. Antigravity reports whether background tasks are still running after a reply.
+
+Click **移除接入** to remove the integration. If the tool crashes or stops sending events, its last event expires after 15 minutes by default. Ember continues to check conversation logs. For a long, silent job, choose **保持唤醒 1 小时** for one hour or **持续保持唤醒** until you switch back to Automatic.
 
 ## Running with the lid closed
 
@@ -43,6 +53,9 @@ ember status --live   # See which tools are active and whether Ember is keeping 
 ember on --for 1h     # Stay awake for one hour
 ember auto            # Return to Automatic
 ember doctor          # Check the background service and power settings
+ember integrate status            # See which tools are configured
+ember integrate codex              # Set up Codex, qoder or antigravity
+ember integrate codex --remove     # Remove the Codex integration
 ```
 
 Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build your own DMG, install Rust and Xcode 26 or later and run `./scripts/build-dmg.sh`. The image is written to `dist/`.

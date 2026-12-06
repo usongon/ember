@@ -268,7 +268,43 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var saved: Preferences?
     @Published private(set) var busy = false
     @Published private(set) var message = ""
+    @Published private(set) var integrations: [String: IntegrationStatus] = [:]
+    @Published private(set) var integrationMessage = ""
+    @Published private(set) var updatingIntegrations = false
     var dirty: Bool { saved.map { PreferencesDraft($0) != draft } ?? false }
+
+    func refreshIntegrations() async {
+        guard !updatingIntegrations else { return }
+        updatingIntegrations = true
+        defer { updatingIntegrations = false }
+        integrationMessage = ""
+        await readIntegrations()
+    }
+
+    private func readIntegrations() async {
+        do {
+            integrations = try await Task.detached {
+                try JSONDecoder().decode([String: IntegrationStatus].self, from: EmberCLI.run(["integrate", "status", "--json"]))
+            }.value
+        } catch {
+            integrations = [:]
+            integrationMessage = error.localizedDescription
+        }
+    }
+
+    func changeIntegration(_ tool: String, remove: Bool) async {
+        guard !updatingIntegrations else { return }
+        updatingIntegrations = true
+        defer { updatingIntegrations = false }
+        do {
+            integrationMessage = try await Task.detached {
+                let args = remove ? ["integrate", tool, "--remove"] : ["integrate", tool]
+                return String(decoding: try EmberCLI.run(args), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }.value
+        } catch { integrationMessage = error.localizedDescription }
+        await readIntegrations()
+    }
 
     func load() async {
         guard !busy else { return }
@@ -325,11 +361,12 @@ struct SettingsView: View {
     @ObservedObject var model: Model
     @StateObject private var settings = SettingsModel()
     @State private var toolsExpanded = false
+    @State private var eventsExpanded = false
     @State private var confirmRemoval = false
 
     private let tools = [
         ("claude", "Claude Code"), ("codex", "Codex"), ("qoder", "Qoder"),
-        ("qwenwork", "千问办公"), ("antigravity", "Antigravity（实验性）"), ("workbuddy", "WorkBuddy CLI")
+        ("qwenwork", "千问办公"), ("antigravity", "Antigravity"), ("workbuddy", "WorkBuddy CLI")
     ]
     private func numberRow(_ title: String, value: Binding<String>, unit: String) -> some View {
         HStack(spacing: 6) {
@@ -395,6 +432,8 @@ struct SettingsView: View {
                 }
                 Divider()
                 toolsList
+                Divider()
+                eventIntegrations
             } else if settings.busy {
                 ProgressView("正在读取设置…").controlSize(.small)
             } else {
@@ -407,6 +446,47 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 20).padding(.vertical, 16)
         .disabled(settings.busy)
+    }
+
+    private var eventIntegrations: some View {
+        DisclosureGroup("任务开始和结束时通知 Ember", isExpanded: $eventsExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("接入后，工具会直接告诉 Ember 任务状态。点击「接入」会更新该工具的个人配置。")
+                    .font(.callout).foregroundStyle(.secondary)
+                ForEach(["Antigravity", "Codex", "Qoder"], id: \.self) { name in
+                    let id = name.lowercased()
+                    let state = settings.integrations[id]
+                    let disabled = settings.saved?.disabledPresets.contains(id) == true
+                    HStack {
+                        Text(name)
+                        Spacer()
+                        if let configured = state?.installed {
+                            if disabled {
+                                Text("自动识别已关闭").font(.caption).foregroundStyle(.secondary)
+                            } else if configured {
+                                Text(state?.last_event_at == nil ? "已配置" : "已收到事件")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Button(configured ? "移除接入" : "接入") {
+                                Task { await settings.changeIntegration(id, remove: configured) }
+                            }
+                            .disabled(!configured && (model.service != .current || disabled))
+                        } else if let error = state?.error {
+                            Text(error).font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text(settings.updatingIntegrations ? "读取中…" : "状态未知").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if model.service != .current { Text("启用或更新 Ember 后台服务后即可接入。").font(.callout) }
+                Button("刷新状态") { Task { await settings.refreshIntegrations() } }
+                    .controlSize(.small)
+                if !settings.integrationMessage.isEmpty { Text(settings.integrationMessage).font(.callout).textSelection(.enabled) }
+            }
+            .padding(.top, 6)
+            .disabled(settings.updatingIntegrations)
+            .task { await settings.refreshIntegrations() }
+        }
     }
 
     var body: some View {

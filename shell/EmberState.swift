@@ -139,6 +139,12 @@ struct LiveStatus: Decodable {
     }
 }
 
+struct IntegrationStatus: Decodable {
+    let installed: Bool?
+    let error: String?
+    let last_event_at: String?
+}
+
 enum EmberCLI {
     // Read stdout/stderr before waiting; a large custom config can fill a pipe.
     static func run(_ args: [String]) throws -> Data {

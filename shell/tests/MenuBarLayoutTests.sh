@@ -1,11 +1,14 @@
 #!/bin/bash
-# Run in a logged-in macOS session. Only the backend is replaced with fixtures.
+# Run in a logged-in macOS session with fixture service state and isolated tool settings.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ember-menu-layout.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 app="$tmp/LayoutTests.app/Contents"
-mkdir -p "$app/MacOS" "$app/Resources/bin"
+mkdir -p "$app/MacOS" "$app/Resources/bin" "$app/Resources/test-home"
+target_dir="${CARGO_TARGET_DIR:-$tmp/target}"
+cargo build --locked --target-dir "$target_dir" -p emberd --bin ember
+cp "$target_dir/debug/ember" "$app/Resources/bin/fixture-ember"
 cat > "$app/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>local.ember.menu-layout-tests</string>
@@ -17,12 +20,19 @@ cat > "$app/Info.plist" <<'PLIST'
 PLIST
 cat > "$app/Resources/bin/ember" <<'CLI'
 #!/bin/sh
-[ "$*" = "status --live --json" ] || exit 1
-sleep 0.2
-cat "$(dirname "$0")/../status.json"
+bin=$(dirname "$0")
+case "$1" in
+    status)
+        [ "$*" = "status --live --json" ] || exit 1
+        sleep 0.2
+        cat "$bin/../status.json" ;;
+    config|integrate)
+        exec /usr/bin/env -i HOME="$bin/../test-home" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$bin/fixture-ember" "$@" ;;
+    *) exit 1 ;;
+esac
 CLI
 chmod +x "$app/Resources/bin/ember"
 swiftc -parse-as-library -target arm64-apple-macosx13.0 \
   shell/EmberApp.swift shell/EmberMenuBar.swift shell/EmberState.swift shell/tests/MenuBarLayoutTests.swift \
   -o "$app/MacOS/LayoutTests"
-"$app/MacOS/LayoutTests"
+HOME="$app/Resources/test-home" CFFIXED_USER_HOME="$app/Resources/test-home" "$app/MacOS/LayoutTests"

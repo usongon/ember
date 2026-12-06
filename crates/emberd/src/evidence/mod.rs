@@ -5,8 +5,8 @@ mod transcript;
 
 use ember_proto::Reason;
 
-/// 单源求值报告。explicit_end 仅 lease 源可为 true（显式 Released）；
-/// process/file 源恒 false（类型上无结束语义，R2）。
+/// 单个来源在本轮识别到的任务。explicit_end 表示上轮活跃的任务均已明确结束，
+/// 例如工具发来了结束事件，或调用方主动释放了租约。
 #[derive(Debug, Clone)]
 pub struct SourceReport {
     pub source_id: String,

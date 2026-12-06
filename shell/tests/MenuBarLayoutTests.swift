@@ -104,6 +104,35 @@ private func setFixture(_ status: String, agents: Int = 0) {
         menu.cancelTracking()
     }
 
+    private func checkSettingsIntegrations() async {
+        let settings = SettingsModel()
+        await settings.load()
+        guard let saved = settings.saved else {
+            require(false, "loading fixture settings: \(settings.message)")
+            return
+        }
+        let original = PreferencesDraft(saved)
+        settings.draft.grace = String(saved.graceSecs + 5)
+        settings.draft.notify.toggle()
+        let unsaved = settings.draft
+        await settings.refreshIntegrations()
+        for tool in ["antigravity", "codex", "qoder"] {
+            require(settings.integrations[tool]?.installed == false, "initial \(tool) integration status")
+            await settings.changeIntegration(tool, remove: false)
+            require(settings.integrations[tool]?.installed == true, "install \(tool): \(settings.integrationMessage)")
+            require(!settings.updatingIntegrations && !settings.integrationMessage.isEmpty, "install result missing")
+            require(settings.draft == unsaved && settings.dirty, "install lost unsaved preferences")
+            await settings.changeIntegration(tool, remove: true)
+            require(settings.integrations[tool]?.installed == false, "remove \(tool): \(settings.integrationMessage)")
+            require(settings.draft == unsaved && settings.dirty, "remove lost unsaved preferences")
+        }
+        let persisted = try? EmberCLI.preferences()
+        require(persisted.map(PreferencesDraft.init) == original, "integration actions saved in-progress preferences")
+        await settings.save()
+        require(!settings.dirty && settings.saved.map(PreferencesDraft.init) == unsaved, "draft could not be saved afterwards")
+        print("Settings model integration checks passed")
+    }
+
     func run() async {
         let watchdog = Timer(timeInterval: 30, repeats: false) { _ in print("FAIL: menu test timed out"); exit(1) }
         RunLoop.main.add(watchdog, forMode: .common)
@@ -145,6 +174,7 @@ private func setFixture(_ status: String, agents: Int = 0) {
         await wait(for: "reopened panel") { self.popover?.isShown == true && model.live?.status == "holding" }
         try? await Task.sleep(nanoseconds: 80_000_000)
         checkLayout("reopened")
+        await checkSettingsIntegrations()
         print("Menu bar layout checks passed")
         exit(0)
     }

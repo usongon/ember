@@ -14,15 +14,29 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-fn build_sources(cfg: &Config, leases_dir: &Path) -> Vec<Box<dyn EvidenceSource>> {
+struct Sources {
+    process: ProcessSource,
+    files: FileSource,
+    leases: LeaseSource,
+}
+
+impl Sources {
+    fn evaluate(&mut self, cfg: &Config, runtime: &Path, now: DateTime<Utc>) -> Vec<emberd::evidence::SourceReport> {
+        let mut events = emberd::hooks::read_valid(runtime, now, cfg.lease_default_ttl_secs);
+        events.retain(|e| !cfg.disabled_presets.contains(&e.tool));
+        vec![self.process.evaluate(now), self.files.evaluate_with_events(now, &events), self.leases.evaluate(now)]
+    }
+}
+
+fn build_sources(cfg: &Config, leases_dir: &Path) -> Sources {
     // 内置预设（默认启用）+ 用户自定义 file 规则 additive 合并
     let mut file_rules = emberd::presets::builtin_file_rules(&cfg.disabled_presets, cfg.preset_freshness_secs);
     file_rules.extend(cfg.file_rules.clone());
-    vec![
-        Box::new(ProcessSource::new(cfg.process_rules.clone())),
-        Box::new(FileSource::new(file_rules)),
-        Box::new(LeaseSource::new(leases_dir.to_path_buf())),
-    ]
+    Sources {
+        process: ProcessSource::new(cfg.process_rules.clone()),
+        files: FileSource::new(file_rules),
+        leases: LeaseSource::new(leases_dir.to_path_buf()),
+    }
 }
 fn rules_sig(cfg: &Config) -> String {
     format!("{:?}|{:?}|{:?}|{}", cfg.process_rules, cfg.file_rules, cfg.disabled_presets, cfg.preset_freshness_secs)
@@ -173,7 +187,7 @@ fn main() {
                 sources = build_sources(&cfg, &leases_dir);
                 sig = new_sig;
             }
-            inputs.evidence = sources.iter_mut().map(|s| s.evaluate(utc)).collect();
+            inputs.evidence = sources.evaluate(&cfg, &dir, utc);
             next_tick = Instant::now().checked_add(Duration::from_secs(cfg.tick_secs.max(1)));
         }
         if sample_battery {
