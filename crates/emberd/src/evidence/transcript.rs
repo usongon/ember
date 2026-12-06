@@ -7,10 +7,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
     Codex,
     Qoder,
+    Antigravity,
 }
 
 impl Format {
@@ -20,6 +21,11 @@ impl Format {
                 Some(Self::Codex)
             } else if dir.ends_with(".qoder/projects") {
                 Some(Self::Qoder)
+            } else if dir.ends_with(".gemini/antigravity/brain")
+                || dir.ends_with(".gemini/antigravity-cli/brain")
+                || dir.ends_with(".gemini/antigravity-ide/brain")
+            {
+                Some(Self::Antigravity)
             } else {
                 None
             }
@@ -55,6 +61,25 @@ struct Message<'a> {
     stop_reason: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct AntigravityRecord<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    source: Option<&'a str>,
+    status: Option<&'a str>,
+    step_index: Option<u64>,
+    // May contain JSON escapes. Discard message text after processing this row.
+    content: Option<String>,
+    tool_calls: Option<Vec<serde::de::IgnoredAny>>,
+}
+
+fn antigravity_id(path: &Path) -> Option<&str> {
+    if !path.ends_with(".system_generated/logs/transcript.jsonl") {
+        return None;
+    }
+    path.ancestors().nth(3)?.file_name()?.to_str()
+}
+
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Activity {
     #[default]
@@ -68,6 +93,7 @@ enum Activity {
 struct Transcript {
     id: Option<String>,
     parent: Option<String>,
+    pending_tasks: HashSet<String>,
     activity: Activity,
     inode: u64,
     size: u64,
@@ -76,10 +102,78 @@ struct Transcript {
 }
 
 impl Transcript {
-    fn observe(&mut self, format: Format, row: Record<'_>) {
+    fn observe_antigravity(&mut self, row: AntigravityRecord<'_>) {
+        let content = row.content.as_deref().unwrap_or_default();
+        match (row.source, row.kind, row.status) {
+            (Some("USER_EXPLICIT") | None, "USER_INPUT", Some("DONE") | None) => {
+                // Another prompt can arrive while a previously launched command is still running.
+                self.activity = Activity::Working;
+            }
+            (Some("SYSTEM_SDK"), "SYSTEM_MESSAGE", _) | (Some("SYSTEM"), "CHECKPOINT", _) => {
+                if self.activity == Activity::Unknown {
+                    self.activity = Activity::MetadataOnly;
+                }
+            }
+            (Some("SYSTEM"), "SYSTEM_MESSAGE", Some("DONE")) => {
+                // Only inspect the envelope. The message body may quote arbitrary sender IDs.
+                let header = content
+                    .split_once(" content=")
+                    .map_or(content, |(header, _)| header);
+                let sender = header
+                    .split_ascii_whitespace()
+                    .find_map(|field| field.strip_prefix("sender="))
+                    .filter(|id| !id.is_empty());
+                if let Some(sender) = sender {
+                    self.pending_tasks.remove(sender);
+                    // The launch envelope identifies a worker's parent. Later replies can
+                    // come from children or peers and must never change that relationship.
+                    if matches!(self.activity, Activity::Unknown | Activity::MetadataOnly)
+                        && row.step_index.is_none_or(|step| step <= 1)
+                        && header.starts_with("[Message]")
+                        && !sender.contains('/')
+                        && self.id.as_deref() != Some(sender)
+                    {
+                        self.parent = Some(sender.to_owned());
+                    }
+                }
+                self.activity = Activity::Working;
+            }
+            (Some("MODEL"), "GENERIC", Some("RUNNING")) => {
+                if let Some(id) = content
+                    .split_once("task id:")
+                    .and_then(|(_, rest)| rest.split_ascii_whitespace().next())
+                {
+                    self.pending_tasks.insert(id.to_owned());
+                }
+                self.activity = Activity::Working;
+            }
+            (Some("MODEL"), "PLANNER_RESPONSE", Some("CANCELED")) => {
+                self.pending_tasks.clear();
+                self.activity = Activity::Finished;
+            }
+            (Some("MODEL"), "PLANNER_RESPONSE", Some("DONE")) => {
+                self.activity = if row.tool_calls.is_some_and(|calls| !calls.is_empty())
+                    || !self.pending_tasks.is_empty()
+                {
+                    Activity::Working
+                } else {
+                    Activity::Finished
+                };
+            }
+            (Some("MODEL"), "GENERIC", Some("DONE" | "ERROR"))
+            | (Some("MODEL"), "PLANNER_RESPONSE", Some("ERROR"))
+            | (Some("SYSTEM"), "ERROR_MESSAGE", Some("DONE")) => self.activity = Activity::Working,
+            _ => {}
+        }
+    }
+
+    fn observe(&mut self, format: Format, line: &[u8]) -> serde_json::Result<()> {
         match format {
             Format::Codex => {
-                let Some(payload) = row.payload else { return };
+                let row: Record = serde_json::from_slice(line)?;
+                let Some(payload) = row.payload else {
+                    return Ok(());
+                };
                 match row.kind {
                     "session_meta" => {
                         if self.activity == Activity::Unknown {
@@ -123,6 +217,7 @@ impl Transcript {
                 }
             }
             Format::Qoder => {
+                let row: Record = serde_json::from_slice(line)?;
                 if self.id.is_none() {
                     self.id = row.session.map(str::to_owned);
                 }
@@ -151,7 +246,9 @@ impl Transcript {
                     _ => {}
                 }
             }
+            Format::Antigravity => self.observe_antigravity(serde_json::from_slice(line)?),
         }
+        Ok(())
     }
 
     fn refresh(&mut self, format: Format, path: &Path, meta: &Metadata) -> io::Result<()> {
@@ -164,6 +261,9 @@ impl Transcript {
         if self.inode != meta.ino() || size <= self.size {
             *self = Self::default();
         }
+        if format == Format::Antigravity && self.id.is_none() {
+            self.id = antigravity_id(path).map(str::to_owned);
+        }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file.take(size - self.offset));
         let mut line = Vec::new();
@@ -173,10 +273,8 @@ impl Transcript {
             if n == 0 {
                 break;
             }
-            match serde_json::from_slice(&line) {
-                Ok(row) => self.observe(format, row),
-                Err(_) if !line.ends_with(b"\n") => break, // Finish the partial record on the next append.
-                Err(_) => {}
+            if self.observe(format, &line).is_err() && !line.ends_with(b"\n") {
+                break; // Finish the partial record on the next append.
             }
             self.offset += n as u64;
         }
@@ -213,38 +311,53 @@ impl Transcripts {
         )
     }
 
-    pub fn codex_parents(&self, older_files: &[PathBuf]) -> HashMap<String, String> {
-        let mut parents: HashMap<_, _> = self
-            .0
-            .values()
-            .filter_map(|log| Some((log.id.clone()?, log.parent.clone()?)))
-            .collect();
-        let mut known: HashSet<_> = self.0.values().filter_map(|log| log.id.clone()).collect();
+    pub fn parents(&self, format: Format, older_files: &[PathBuf]) -> HashMap<String, String> {
+        let mut parents = HashMap::new();
+        let mut known = HashSet::new();
+        for (path, log) in &self.0 {
+            if Format::for_directory(path) != Some(format) {
+                continue;
+            }
+            if let Some(id) = &log.id {
+                known.insert(id.clone());
+                if let Some(parent) = &log.parent {
+                    parents.insert(id.clone(), parent.clone());
+                }
+            }
+        }
         let mut pending: Vec<_> = parents.values().cloned().collect();
         while let Some(id) = pending.pop() {
             if !known.insert(id.clone()) {
                 continue;
             }
-            // Resolve only referenced ancestors. A rollout's filename ends in its thread ID.
-            let path = older_files.iter().find(|path| {
-                path.file_stem()
+            // Read stale logs only when an active descendant refers to them.
+            let path = older_files.iter().find(|path| match format {
+                Format::Antigravity => antigravity_id(path) == Some(id.as_str()),
+                Format::Codex => path
+                    .file_stem()
                     .and_then(|s| s.to_str())
                     .is_some_and(|stem| {
                         stem == id || stem.strip_suffix(&id).is_some_and(|s| s.ends_with('-'))
-                    })
+                    }),
+                Format::Qoder => false,
             });
             let Some(file) = path.and_then(|p| File::open(p).ok()) else {
                 continue;
             };
-            let mut header = Vec::new();
-            if BufReader::new(file).read_until(b'\n', &mut header).is_err() {
-                continue;
-            }
-            let Ok(row) = serde_json::from_slice(&header) else {
-                continue;
-            };
             let mut ancestor = Transcript::default();
-            ancestor.observe(Format::Codex, row);
+            if format == Format::Antigravity {
+                ancestor.id = Some(id.clone());
+            }
+            for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+                let _ = ancestor.observe(format, &line);
+                // Codex puts its identity in the first row. Antigravity can emit
+                // SDK metadata before its first message (the launch envelope).
+                if format == Format::Codex
+                    || matches!(ancestor.activity, Activity::Working | Activity::Finished)
+                {
+                    break;
+                }
+            }
             if ancestor.id.as_ref() == Some(&id)
                 && let Some(parent) = ancestor.parent
             {

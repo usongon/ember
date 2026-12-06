@@ -150,6 +150,7 @@ impl EvidenceSource for FileSource {
         let mut sessions = Vec::new();
         let mut recent = HashSet::new();
         let mut older_codex_files = Vec::new();
+        let mut older_antigravity_files = Vec::new();
         let mut reasons = vec![];
         let mut working = false;
         for rule in &self.rules {
@@ -188,18 +189,28 @@ impl EvidenceSource for FileSource {
                     } else {
                         break; // 只需 working：短路
                     }
-                } else if need_count && matches!(format, Some(Format::Codex)) {
-                    older_codex_files.push(f);
+                } else if need_count {
+                    match format {
+                        Some(Format::Codex) => older_codex_files.push(f),
+                        Some(Format::Antigravity) => older_antigravity_files.push(f),
+                        _ => {}
+                    }
                 }
             }
             if !need_count && working { break; }
         }
         if need_count {
-            let parents = self.transcripts.codex_parents(&older_codex_files);
+            let codex_parents = self.transcripts.parents(Format::Codex, &older_codex_files);
+            let antigravity_parents = self.transcripts.parents(Format::Antigravity, &older_antigravity_files);
             let mut chats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for (name, session) in &sessions {
                 let mut root = session.as_str();
-                if name == "Codex" {
+                let parents = match name.as_str() {
+                    "Codex" => Some(&codex_parents),
+                    "Antigravity" => Some(&antigravity_parents),
+                    _ => None,
+                };
+                if let Some(parents) = parents {
                     for _ in 0..parents.len() {
                         let Some(parent) = parents.get(root) else { break };
                         root = parent;
@@ -308,6 +319,118 @@ mod tests {
             assert!(!source.evaluate(now + chrono::Duration::seconds(181)).working);
             fs::remove_dir_all(brain).unwrap();
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_turns_background_tasks_and_expiration() {
+        use serde_json::json;
+        use std::fs;
+        use std::io::Write;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let brain = root.join(".gemini/antigravity-cli/brain");
+        let logs = brain.join("c1/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut log = fs::File::create(logs.join("transcript.jsonl")).unwrap();
+        let mut src = FileSource::new(vec![FileRule {
+            glob: format!("{}/*/.system_generated/logs/transcript.jsonl", brain.display()),
+            freshness_window_secs: 180,
+        }]);
+        let mut check = |row: serde_json::Value, working| {
+            writeln!(log, "{row}").unwrap();
+            let report = src.evaluate(log.metadata().unwrap().modified().unwrap().into());
+            assert_eq!(report.working, working, "{row}");
+            assert_eq!(report.agents.len(), usize::from(working), "{row}");
+        };
+        let sdk = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM_SDK","status":"DONE"});
+        let checkpoint = json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE"});
+        let input = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE"});
+        let done = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+                          "content":"Final answer\n\"quoted\""});
+        let running = |id: &str| json!({"type":"GENERIC","source":"MODEL","status":"RUNNING",
+            "content":format!("Starting \"test\"\nTool is running as a background task with task id: {id}")});
+        let wake = |id: &str| json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE",
+            "content":format!("[Message] timestamp=now sender={id} priority=1 content=done")});
+        check(checkpoint.clone(), false);
+        check(sdk.clone(), false);
+        check(input.clone(), true);
+        check(sdk, true);
+        check(json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+                     "tool_calls":[{"name":"run_command"}]}), true);
+        for status in ["DONE", "ERROR"] {
+            check(json!({"type":"GENERIC","source":"MODEL","status":status}), true);
+        }
+        check(done.clone(), false);
+        check(checkpoint, false);
+        check(input.clone(), true);
+        check(running("c1/task-87"), true);
+        check(running("c1/task-88"), true);
+        check(done.clone(), true);
+        check(wake("c1/task-8"), true);
+        check(wake("c1/task-87"), true);
+        check(done.clone(), true);
+        check(wake("c1/task-88"), true);
+        check(json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","tool_calls":[]}), false);
+        check(wake("c1/task-99"), true);
+        check(running("c1/task-1"), true);
+        check(json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"CANCELED"}), false);
+        check(input.clone(), true);
+        check(done.clone(), false);
+        check(input.clone(), true);
+        check(running("c1/task-2"), true);
+        check(input, true);
+        check(json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"ERROR"}), true);
+        check(json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE"}), true);
+        check(done.clone(), true);
+        check(wake("c1/task-2"), true);
+        check(done.clone(), false);
+        check(running("c1/task-3"), true);
+        check(done, true);
+        let last_write: DateTime<Utc> = log.metadata().unwrap().modified().unwrap().into();
+        let expired = src.evaluate(last_write + chrono::Duration::seconds(181));
+        assert!(!expired.working);
+        assert!(expired.agents.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_groups_workers_under_the_launching_conversation() {
+        use std::fs;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let brain = root.join(".gemini/antigravity-ide/brain");
+        let write_log = |id: &str, rows: &[&str]| {
+            let logs = brain.join(id).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("transcript.jsonl");
+            fs::write(&path, rows.join("\n") + "\n").unwrap();
+            path
+        };
+        let input = r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE"}"#;
+        let done = r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE"}"#;
+        let sdk = r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM_SDK","status":"DONE","step_index":0}"#;
+        let message = |sender: &str, step| serde_json::json!({"type":"SYSTEM_MESSAGE",
+            "source":"SYSTEM","status":"DONE","step_index":step,"content":format!(
+                "[Message] timestamp=now sender={sender} priority=2 content=perform task")}).to_string();
+        let main = write_log("c1", &[input, &message("other-chat", 9)]);
+        let worker = write_log("worker", &[sdk, &message("c1", 1), &message("unrelated", 5), done]);
+        write_log("nested", &[&message("worker", 1)]);
+        write_log("worker2", &[&message("c1", 1)]);
+        write_log("another", &[&message("c1/task-8", 1)]);
+        let rule = FileRule {
+            glob: format!("{}/*/.system_generated/logs/transcript.jsonl", brain.display()),
+            freshness_window_secs: 180,
+        };
+        let now = Utc::now() + chrono::Duration::seconds(1);
+        let report = FileSource::new(vec![rule.clone()]).evaluate(now);
+        assert_eq!(report.agents, [("Antigravity".into(), 2)]);
+        // A stale intermediate worker still links the active grandchild to its root on cold start.
+        for path in [main, worker] {
+            fs::File::options().write(true).open(path).unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(300)).unwrap();
+        }
+        let report = FileSource::new(vec![rule]).evaluate(now);
+        assert!(report.working);
+        assert_eq!(report.agents, [("Antigravity".into(), 2)]);
         fs::remove_dir_all(root).unwrap();
     }
 
