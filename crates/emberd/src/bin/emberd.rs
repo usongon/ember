@@ -89,6 +89,8 @@ fn main() {
     let snap_path = paths::state_path();
     let mut persistent_warnings: Vec<String> = vec![];
     let mut prev_blocked = false;
+    let mut cached_bat = BatteryStatus { percent: 100, charging: true, veto: false };
+    let mut last_bat_at: Option<DateTime<Utc>> = None;
     let self_pid = std::process::id();
 
     eprintln!("emberd 启动：dir={} pid={self_pid}", dir.display());
@@ -111,7 +113,7 @@ fn main() {
                             helper: helper_status.clone(),
                             desired_disablesleep: current_snap.desired_disablesleep,
                             assertions: assertions_list(),
-                            config_valid: config::validate(&cfg).is_ok(),
+                            config_valid: config::load(&cfg_path).is_ok(),
                             warnings: current_snap.warnings.clone(),
                             leases: lease_io::read_all(&leases_dir),
                             file_rules: emberd::evidence::file::rule_status(&rules, Utc::now()),
@@ -135,12 +137,16 @@ fn main() {
                     if !persistent_warnings.contains(&w) { persistent_warnings.push(w); }
                 }
             }
-            Ok(EngineMsg::HelperEof) => {
-                helper_status.connected = false;
-                helper_status.actual = None;
-                let w = "[helper] 合盖保护失效（闲置保护仍在）".to_string();
-                eprintln!("{w}");
-                if !persistent_warnings.contains(&w) { persistent_warnings.push(w); }
+            Ok(EngineMsg::HelperEof { generation }) => {
+                // 代际守卫：仅当 EOF 来自当前连接才置 disconnected（防重连竞态误报）
+                let cur = hw.lock().unwrap().as_ref().map(|(g, _)| *g);
+                if cur == Some(generation) || cur.is_none() {
+                    helper_status.connected = false;
+                    helper_status.actual = None;
+                    let w = "[helper] 合盖保护失效（闲置保护仍在）".to_string();
+                    eprintln!("{w}");
+                    if !persistent_warnings.contains(&w) { persistent_warnings.push(w); }
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -161,17 +167,23 @@ fn main() {
         // 三源求值
         let now: DateTime<Utc> = Utc::now();
         let reports: Vec<_> = sources.iter_mut().map(|s| s.evaluate(now)).collect();
-        let bat = match battery::read() {
-            Ok(b) => {
-                persistent_warnings.retain(|w| !w.contains("电量读取失败"));
-                b
-            }
-            Err(e) => {
-                let w = format!("[power] 电量读取失败，电池守卫暂不可用：{e}");
-                if !persistent_warnings.contains(&w) { persistent_warnings.push(w); }
-                BatteryStatus { percent: 100, charging: true, veto: false }
-            }
-        };
+        // 电池降频 10s（变化慢，省每 tick spawn pmset）
+        let need_bat = last_bat_at.map(|t| (now - t).num_seconds() >= 10).unwrap_or(true);
+        if need_bat {
+            cached_bat = match battery::read() {
+                Ok(b) => {
+                    persistent_warnings.retain(|w| !w.contains("电量读取失败"));
+                    b
+                }
+                Err(e) => {
+                    let w = format!("[power] 电量读取失败，电池守卫暂不可用：{e}");
+                    if !persistent_warnings.contains(&w) { persistent_warnings.push(w); }
+                    BatteryStatus { percent: 100, charging: true, veto: false }
+                }
+            };
+            last_bat_at = Some(now);
+        }
+        let bat = cached_bat;
         let inputs = Inputs { evidence: reports, manual, battery: bat };
         let params = Params {
             grace: Duration::from_secs(cfg.grace_secs),

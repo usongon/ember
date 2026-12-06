@@ -12,7 +12,7 @@ pub enum EngineMsg {
     Request { req: Request, reply: Sender<Response> },
     HelperHello { version: String },
     HelperAck { actual: bool, error: Option<String> },
-    HelperEof,
+    HelperEof { generation: u64 },
 }
 
 /// libc getpeereid：std peer_cred 为 unstable（真机核实 issue #42839）。
@@ -76,7 +76,7 @@ fn helper_loop(stream: UnixStream, tx: Sender<EngineMsg>, hw: Arc<Mutex<Option<(
                 let mut g = hw.lock().unwrap();
                 if matches!(g.as_ref(), Some((cur, _)) if *cur == my_gen) { *g = None; }
                 drop(g);
-                let _ = tx.send(EngineMsg::HelperEof);
+                let _ = tx.send(EngineMsg::HelperEof { generation: my_gen });
                 return;
             }
             Ok(_) => {}

@@ -17,12 +17,6 @@ pub struct SourceReport {
     pub agents: Vec<(String, usize)>,
 }
 
-impl SourceReport {
-    pub fn unknown(source_id: &str) -> Self {
-        SourceReport { source_id: source_id.into(), working: false, explicit_end: false, reasons: vec![], warnings: vec![], agents: vec![] }
-    }
-}
-
 pub trait EvidenceSource {
     fn evaluate(&mut self, now: chrono::DateTime<chrono::Utc>) -> SourceReport;
 }

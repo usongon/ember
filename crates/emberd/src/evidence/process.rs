@@ -124,7 +124,9 @@ impl EvidenceSource for ProcessSource {
                 reasons.push(Reason { source: "process".into(), tool: basename(&r.match_).to_string(), task: detail.clone(), detail });
             }
         }
-        SourceReport { source_id: "process".into(), working, explicit_end: false, reasons, warnings: vec![], agents: vec![] }
+        // R2 类型约束：process 源只能 Working/Unknown，类型上无 Idle。
+        let verdict = if working { ember_proto::ProcessVerdict::Working } else { ember_proto::ProcessVerdict::Unknown };
+        SourceReport { source_id: "process".into(), working: matches!(verdict, ember_proto::ProcessVerdict::Working), explicit_end: false, reasons, warnings: vec![], agents: vec![] }
     }
 }
 

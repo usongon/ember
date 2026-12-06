@@ -78,12 +78,14 @@ final class Model: ObservableObject {
     }
 
     func run(_ arg: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/local/bin/ember")
-        p.arguments = [arg]
-        try? p.run()
-        p.waitUntilExit()
-        refresh()
+        DispatchQueue.global().async { [self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/local/bin/ember")
+            p.arguments = [arg]
+            try? p.run()
+            p.waitUntilExit()
+            DispatchQueue.main.async { self.refresh() }
+        }
     }
 
     private func runPrivileged(_ scriptName: String) -> Bool {

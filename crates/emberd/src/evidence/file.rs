@@ -69,12 +69,25 @@ fn walk_files(base: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// 会话计数降频间隔（秒）：working 每 tick 短路判定，计数低频全量，保节能。
+const COUNT_INTERVAL_SECS: i64 = 10;
+
+/// 从 glob 尾段提取扩展名（如 "*.jsonl" → ".jsonl"），walk 后先按扩展名剪枝再 stat。
+fn glob_ext(glob: &str) -> Option<String> {
+    let tail = glob.rsplit('/').next()?;
+    tail.strip_prefix("*.").map(|e| format!(".{e}"))
+}
+
 pub struct FileSource {
     rules: Vec<FileRule>,
+    cached_agents: Vec<(String, usize)>,
+    last_count_at: Option<DateTime<Utc>>,
 }
 
 impl FileSource {
-    pub fn new(rules: Vec<FileRule>) -> Self { FileSource { rules } }
+    pub fn new(rules: Vec<FileRule>) -> Self {
+        FileSource { rules, cached_agents: vec![], last_count_at: None }
+    }
 }
 
 /// doctor 用：逐条 file 规则报告 base 是否存在、是否有新鲜命中（暴露用户自定义规则笔误）。
@@ -116,34 +129,51 @@ fn agent_label(path: &str) -> &'static str {
 impl EvidenceSource for FileSource {
     fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
         let now_sys: SystemTime = now.into();
+        let need_count = self.last_count_at.map(|t| (now - t).num_seconds() >= COUNT_INTERVAL_SECS).unwrap_or(true);
         let mut counts: Vec<(String, usize)> = vec![];
         let mut reasons = vec![];
+        let mut working = false;
         for rule in &self.rules {
             let full = expand_home(&rule.glob);
             let base = static_prefix(&full);
             if !base.exists() { continue; }
             let pattern = full.strip_prefix(&base).unwrap_or(Path::new("")).to_string_lossy().to_string();
+            let ext = glob_ext(&rule.glob);
             let mut files = vec![];
             walk_files(&base, &mut files);
             let window = Duration::from_secs(rule.freshness_window_secs);
             for f in files {
+                // 扩展名剪枝：无关文件不 stat（节能）。
+                if let Some(e) = &ext { if !f.to_string_lossy().ends_with(e.as_str()) { continue; } }
                 let rel = f.strip_prefix(&base).unwrap_or(&f).to_string_lossy().to_string();
                 if !glob_match(&pattern, &rel) { continue; }
                 let Ok(meta) = std::fs::metadata(&f) else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
                 if now_sys.duration_since(mtime).map(|d| d <= window).unwrap_or(false) {
+                    working = true;
                     let name = agent_label(&f.display().to_string()).to_string();
-                    match counts.iter_mut().find(|(n, _)| *n == name) {
-                        Some((_, c)) => *c += 1,
-                        None => counts.push((name.clone(), 1)),
-                    }
                     if reasons.is_empty() {
-                        reasons.push(Reason { source: "file".into(), tool: name, task: rel, detail: f.display().to_string() });
+                        reasons.push(Reason { source: "file".into(), tool: name.clone(), task: rel, detail: f.display().to_string() });
+                    }
+                    if need_count {
+                        match counts.iter_mut().find(|(n, _)| *n == name) {
+                            Some((_, c)) => *c += 1,
+                            None => counts.push((name, 1)),
+                        }
+                    } else {
+                        break; // 只需 working：短路
                     }
                 }
             }
+            if !need_count && working { break; }
         }
-        SourceReport { source_id: "file".into(), working: !counts.is_empty(), explicit_end: false, reasons, warnings: vec![], agents: counts }
+        if need_count {
+            self.cached_agents = counts;
+            self.last_count_at = Some(now);
+        }
+        // R2 类型约束：file 源只能 Working/Unknown，类型上无 Idle。
+        let verdict = if working { ember_proto::FileVerdict::Working } else { ember_proto::FileVerdict::Unknown };
+        SourceReport { source_id: "file".into(), working: matches!(verdict, ember_proto::FileVerdict::Working), explicit_end: false, reasons, warnings: vec![], agents: self.cached_agents.clone() }
     }
 }
 

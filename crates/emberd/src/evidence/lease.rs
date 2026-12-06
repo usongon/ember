@@ -47,6 +47,11 @@ pub struct LeaseSource {
     dir: PathBuf,
 }
 
+/// id 不得含路径分隔符/穿越（daemon 侧守卫，与 CLI 一致）。
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..")
+}
+
 impl LeaseSource {
     pub fn new(dir: PathBuf) -> Self { LeaseSource { dir } }
     fn path(&self, id: &str) -> PathBuf { self.dir.join(format!("{id}.json")) }
@@ -74,11 +79,30 @@ impl EvidenceSource for LeaseSource {
                 None => agents.push((r.tool.clone(), 1)),
             }
         }
+        // 并发安全：写回/删除前重读校验，避免吞掉并发 acquire 刚写的新 Active。
         for rec in &out.write_back {
-            let _ = ember_proto::lease_io::write_atomic(&self.path(&rec.id), rec);
+            if !valid_id(&rec.id) { continue; }
+            let p = self.path(&rec.id);
+            if let Some(cur) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
+                if cur.state == LeaseState::Active && cur.updated_at == rec.updated_at {
+                    let _ = ember_proto::lease_io::write_atomic(&p, rec);
+                }
+            }
         }
         for id in &out.delete {
-            let _ = ember_proto::lease_io::reap(&self.path(id));
+            if !valid_id(id) { continue; }
+            let p = self.path(id);
+            if let Some(cur) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
+                let decided = out.verdicts.iter().find(|(i, _)| i == id).map(|(_, v)| *v);
+                let still = match decided {
+                    Some(LeaseVerdict::Released) => cur.state == LeaseState::Released,
+                    Some(LeaseVerdict::Expired) => cur.state == LeaseState::Expired,
+                    _ => false,
+                };
+                if still && cur.updated_at == records.iter().find(|r| &r.id == id).map(|r| r.updated_at).unwrap_or(cur.updated_at) {
+                    let _ = ember_proto::lease_io::reap(&p);
+                }
+            }
         }
         SourceReport { source_id: "lease".into(), working, explicit_end, reasons, warnings: vec![], agents }
     }

@@ -9,6 +9,7 @@ use std::time::Duration;
 /// 可测试执行器抽象（mock 断言调用序列）。
 trait SleepExec {
     fn set(&self, disabled: bool) -> Result<bool, String>;
+    fn current(&self) -> Option<bool>;
 }
 
 struct PmsetExec;
@@ -23,6 +24,17 @@ impl SleepExec for PmsetExec {
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
+    }
+    fn current(&self) -> Option<bool> {
+        let out = Command::new("/usr/bin/pmset").args(["-g"]).output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        for line in s.lines() {
+            let l = line.trim();
+            if l.starts_with("disablesleep") {
+                return Some(l.split_whitespace().last()? == "1");
+            }
+        }
+        Some(false)
     }
 }
 
@@ -41,7 +53,7 @@ fn session(stream: UnixStream, exec: &dyn SleepExec) -> Result<(), String> {
         if let Ok(HelperMsg::SetSleep { disabled }) = codec::decode_line::<HelperMsg>(&line) {
             let ack = match exec.set(disabled) {
                 Ok(actual) => HelperMsg::Ack { actual, error: None },
-                Err(e) => HelperMsg::Ack { actual: !disabled, error: Some(e) },
+                Err(e) => HelperMsg::Ack { actual: exec.current().unwrap_or(!disabled), error: Some(e) },
             };
             writer.write_all(codec::encode_line(&ack).as_bytes()).map_err(|e| e.to_string())?;
             writer.flush().map_err(|e| e.to_string())?;
@@ -86,6 +98,9 @@ mod tests {
         fn set(&self, disabled: bool) -> Result<bool, String> {
             self.calls.lock().unwrap().push(disabled);
             Ok(disabled)
+        }
+        fn current(&self) -> Option<bool> {
+            self.calls.lock().unwrap().last().copied()
         }
     }
 

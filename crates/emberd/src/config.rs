@@ -22,6 +22,7 @@ fn d_preset_fresh() -> u64 { 180 }
 pub enum Mode { #[default] Presence, Cpu }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProcessRule {
     #[serde(rename = "match")]
     pub match_: String,
@@ -33,6 +34,7 @@ pub struct ProcessRule {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileRule {
     pub glob: String,
     #[serde(default = "d_fresh")]
@@ -40,6 +42,7 @@ pub struct FileRule {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "d_tick")] pub tick_secs: u64,
     #[serde(default = "d_grace")] pub grace_secs: u64,
@@ -81,6 +84,14 @@ pub fn validate(cfg: &Config) -> Result<()> {
     }
     if cfg.preset_freshness_secs < 1 {
         return Err(Error::Config("preset_freshness_secs 必须 >= 1（设 0 会废掉全部内置预设）".into()));
+    }
+    if cfg.lease_default_ttl_secs < 1 || cfg.lease_max_lifetime_secs < 1 {
+        return Err(Error::Config("lease_default_ttl_secs / lease_max_lifetime_secs 必须 >= 1".into()));
+    }
+    for d in &cfg.disabled_presets {
+        if !crate::presets::PRESETS.iter().any(|p| p.id == d) {
+            return Err(Error::Config(format!("disabled_presets 含未知预设 id：{d}")));
+        }
     }
     for r in &cfg.process_rules {
         // regex 前缀未实现（P4 shortcut）：加载期拒绝，杜绝静默 no-op 与 IDE 守卫绕过。
