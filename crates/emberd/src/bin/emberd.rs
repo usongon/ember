@@ -104,14 +104,19 @@ fn main() {
                     Request::Off => { manual = ManualMode::Off; Response::Ok }
                     Request::Auto => { manual = ManualMode::Auto; Response::Ok }
                     Request::Kick => Response::Ok,
-                    Request::Doctor => Response::Doctor(Diagnostics {
-                        helper: helper_status.clone(),
-                        desired_disablesleep: current_snap.desired_disablesleep,
-                        assertions: assertions_list(),
-                        config_valid: config::validate(&cfg).is_ok(),
-                        warnings: current_snap.warnings.clone(),
-                        leases: lease_io::read_all(&leases_dir),
-                    }),
+                    Request::Doctor => {
+                        let mut rules = emberd::presets::builtin_file_rules(&cfg.disabled_presets, cfg.preset_freshness_secs);
+                        rules.extend(cfg.file_rules.clone());
+                        Response::Doctor(Diagnostics {
+                            helper: helper_status.clone(),
+                            desired_disablesleep: current_snap.desired_disablesleep,
+                            assertions: assertions_list(),
+                            config_valid: config::validate(&cfg).is_ok(),
+                            warnings: current_snap.warnings.clone(),
+                            leases: lease_io::read_all(&leases_dir),
+                            file_rules: emberd::evidence::file::rule_status(&rules, Utc::now()),
+                        })
+                    }
                 };
                 let _ = reply.send(resp);
             }

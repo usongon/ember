@@ -136,6 +136,10 @@ fn cmd_doctor() {
             println!("desired_disablesleep={} config_valid={}", d.desired_disablesleep, d.config_valid);
             println!("assertions:"); for a in &d.assertions { println!("  {a}"); }
             println!("leases: {}", d.leases.len());
+            println!("file 规则（base 存在 / 有新鲜命中）：");
+            for r in &d.file_rules {
+                println!("  [{}{}] {}", if r.base_exists { "在" } else { "缺" }, if r.fresh { "/活" } else { "" }, r.glob);
+            }
             println!("warnings:"); for w in &d.warnings { println!("  {w}"); }
         }
         _ => println!("daemon 未运行，无法 doctor"),

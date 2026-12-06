@@ -77,6 +77,31 @@ impl FileSource {
     pub fn new(rules: Vec<FileRule>) -> Self { FileSource { rules } }
 }
 
+/// doctor 用：逐条 file 规则报告 base 是否存在、是否有新鲜命中（暴露用户自定义规则笔误）。
+pub fn rule_status(rules: &[FileRule], now: DateTime<Utc>) -> Vec<ember_proto::RuleStatus> {
+    let now_sys: SystemTime = now.into();
+    rules.iter().map(|rule| {
+        let full = expand_home(&rule.glob);
+        let base = static_prefix(&full);
+        let exists = base.exists();
+        let mut fresh = false;
+        if exists {
+            let pattern = full.strip_prefix(&base).unwrap_or(Path::new("")).to_string_lossy().to_string();
+            let mut files = vec![];
+            walk_files(&base, &mut files);
+            let window = Duration::from_secs(rule.freshness_window_secs);
+            for f in files {
+                let rel = f.strip_prefix(&base).unwrap_or(&f).to_string_lossy().to_string();
+                if !glob_match(&pattern, &rel) { continue; }
+                if let Ok(m) = std::fs::metadata(&f).and_then(|m| m.modified()) {
+                    if now_sys.duration_since(m).map(|d| d <= window).unwrap_or(false) { fresh = true; break; }
+                }
+            }
+        }
+        ember_proto::RuleStatus { glob: rule.glob.clone(), base_exists: exists, fresh }
+    }).collect()
+}
+
 /// 从 transcript 路径推断 agent 名（让状态显示「哪个 agent 在干活」）。
 fn agent_label(path: &str) -> &'static str {
     if path.contains(".claude") { "Claude Code" }

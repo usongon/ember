@@ -66,6 +66,13 @@ pub struct StateSnapshot {
 pub enum Request { Status, On, Off, Auto, Kick, Doctor }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleStatus {
+    pub glob: String,
+    pub base_exists: bool,
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostics {
     pub helper: HelperStatus,
     pub desired_disablesleep: bool,
@@ -73,6 +80,7 @@ pub struct Diagnostics {
     pub config_valid: bool,
     pub warnings: Vec<String>,
     pub leases: Vec<LeaseRecord>,
+    pub file_rules: Vec<RuleStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
