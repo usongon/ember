@@ -12,7 +12,9 @@ Ember is a Mac menu bar app that keeps your computer awake while tools like Code
 2. Click Ember in the menu bar and choose **启用后台服务…** (Enable background service). Enter your administrator password when macOS asks permission to install the helper that manages sleep.
 3. Leave Ember on **自动** (Automatic). The next time you start a job, click the icon to see which tools Ember has picked up.
 
-**Seeing “Ember Not Opened” the first time you launch it?** This beta hasn't been notarized by Apple. If you got the DMG from this project's GitHub releases and trust it, click **Done**. Open **System Settings → Privacy & Security**, scroll down to the entry for Ember and click **Open Anyway**. Confirm when prompted. After that you can open Ember normally. [Apple’s instructions](https://support.apple.com/en-us/102445)
+**Seeing “Ember Not Opened” the first time you launch it?** I make Ember available for free, and I can’t afford the Apple Developer Program membership fee right now. That’s why I haven’t submitted this beta to Apple for notarization. The “Apple could not verify” message refers to that missing check. macOS gives a different warning when it detects malware.
+
+If you got the DMG from this project's GitHub releases and trust it, click **Done**. Open **System Settings → Privacy & Security**, scroll down to the entry for Ember and click **Open Anyway**. Confirm when prompted. After that you can open Ember normally. [Apple’s instructions](https://support.apple.com/en-us/102445)
 
 ## Which tools does it recognize?
 
