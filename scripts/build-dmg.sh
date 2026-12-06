@@ -46,9 +46,10 @@ swiftc -O scripts/make-dmg-background.swift -o dist/mkbg -framework AppKit
 # 读写 DMG → 布局 → 压缩只读
 RW=dist/ember-rw.dmg
 rm -f "$RW" dist/ember-0.0.1-beta.dmg
-hdiutil create -size 20m -fs HFS+ -volname ember -ov "$RW" >/dev/null
+hdiutil create -size 20m -fs HFS+ -volname "Ember 0.0.1-beta" -ov "$RW" >/dev/null
 hdiutil attach "$RW" -nobrowse >/dev/null
-MP=/Volumes/ember
+MP="/Volumes/Ember 0.0.1-beta"
+hdiutil detach "$MP" 2>/dev/null || true
 cp -R "$APP" "$MP/"
 ln -s /Applications "$MP/Applications"
 mkdir -p "$MP/.background"
@@ -56,7 +57,7 @@ cp dist/background.png "$MP/.background/background.png"
 
 osascript <<'EOF'
 tell application "Finder"
-  tell disk "ember"
+  tell disk "Ember 0.0.1-beta"
     open
     set current view of container window to icon view
     set toolbar visible of container window to false
