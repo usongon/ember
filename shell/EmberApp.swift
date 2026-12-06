@@ -254,9 +254,7 @@ let presetList: [PresetItem] = [
 ]
 
 final class SettingsModel: ObservableObject {
-    @Published var tick = 2
     @Published var grace = 60
-    @Published var presetFresh = 180
     @Published var threshold = 20
     @Published var notify = true
     @Published var disabled: Set<String> = []
@@ -277,9 +275,7 @@ final class SettingsModel: ObservableObject {
     func load() {
         guard let out = cli(["config", "get"]),
               let obj = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any] else { return }
-        tick = obj["tick_secs"] as? Int ?? 2
         grace = obj["grace_secs"] as? Int ?? 60
-        presetFresh = obj["preset_freshness_secs"] as? Int ?? 180
         threshold = obj["battery_threshold"] as? Int ?? 20
         notify = obj["notify"] as? Bool ?? true
         disabled = Set(obj["disabled_presets"] as? [String] ?? [])
@@ -287,12 +283,10 @@ final class SettingsModel: ObservableObject {
 
     func save() {
         // 自由输入 clamp 到合法范围，避免后端拒绝造成困惑
-        tick = min(max(tick, 1), 30)
         grace = min(max(grace, 0), 600)
-        presetFresh = min(max(presetFresh, 30), 600)
         threshold = min(max(threshold, 5), 60)
         let patch: [String: Any] = [
-            "tick_secs": tick, "grace_secs": grace, "preset_freshness_secs": presetFresh,
+            "grace_secs": grace,
             "battery_threshold": threshold, "notify": notify,
             "disabled_presets": Array(disabled),
         ]
@@ -302,7 +296,22 @@ final class SettingsModel: ObservableObject {
     }
 }
 
-/// 设置行：左标签+info hover，右数值可直接输入（非仅 stepper）。
+/// info 提示：hover 立即弹出（<1s），点击亦可开关；不用系统 tooltip 的长延迟。
+struct InfoTip: View {
+    let text: String
+    @State private var show = false
+    var body: some View {
+        Image(systemName: "info.circle")
+            .foregroundStyle(.secondary)
+            .onHover { h in show = h }
+            .onTapGesture { show.toggle() }
+            .popover(isPresented: $show, arrowEdge: .bottom) {
+                Text(text).font(.caption).padding(8).frame(maxWidth: 220)
+            }
+    }
+}
+
+/// 设置行：左标签+info，右数值可直接输入。
 struct NumRow: View {
     let label: String
     let tip: String
@@ -311,9 +320,7 @@ struct NumRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(label)
-            Image(systemName: "info.circle")
-                .foregroundStyle(.secondary)
-                .help(tip)
+            InfoTip(text: tip)
             Spacer()
             TextField("", value: $value, format: .number)
                 .frame(width: 64)
@@ -328,16 +335,14 @@ struct SettingsView: View {
     @StateObject private var s = SettingsModel()
     var body: some View {
         Form {
-            Section("通用") {
-                NumRow(label: "检测间隔", tip: "多久检查一次 agent 是否在工作", unit: "秒", value: $s.tick)
+            Section("休眠") {
                 NumRow(label: "结束后等待", tip: "agent 停止后再等多久才休眠", unit: "秒", value: $s.grace)
-                NumRow(label: "会话超时", tip: "会话记录多久没更新就认为已结束", unit: "秒", value: $s.presetFresh)
             }
             Section("电池") {
                 NumRow(label: "低电阈值", tip: "电量低于此值且未充电时，放手让 Mac 休眠", unit: "%", value: $s.threshold)
                 Toggle("低电时通知", isOn: $s.notify)
             }
-            Section("监控的工具") {
+            Section("自动识别") {
                 ForEach(presetList) { p in
                     Toggle(p.label, isOn: Binding(
                         get: { !s.disabled.contains(p.id) },
@@ -351,7 +356,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 420)
+        .frame(width: 440, height: 400)
         .onAppear { s.load() }
     }
 }
