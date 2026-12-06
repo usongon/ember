@@ -1,14 +1,31 @@
 #!/bin/bash
-# 构建 0.0.1-beta 设计版 DMG：Ember.app + Applications 别名 + 引导背景，拖拽安装，无文档 clutter、无终端。
+# 构建和校验用于拖拽安装的 macOS 镜像。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release --workspace
+cargo build --locked --release --workspace
+VERSION=$(awk '/^\[workspace.package\]/{found=1; next} found && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+RELEASE="$VERSION.beta"
 mkdir -p dist
-APP=dist/Ember.app
-rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
-swiftc -parse-as-library -O shell/EmberApp.swift -o "$APP/Contents/MacOS/Ember" \
-  -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+STAGE=$(mktemp -d "$PWD/dist/.ember-build.XXXXXX")
+APP="$STAGE/Ember.app"
+MP=""
+RW="$STAGE/staging.dmg"
+OUTPUT="${1:-$PWD/dist/Ember-$RELEASE.dmg}"
+MOUNTED=false
+cleanup() {
+  if $MOUNTED; then
+    hdiutil detach "$MP" >/dev/null || hdiutil detach -force "$MP" >/dev/null || {
+      echo "无法卸载构建卷，已保留 $STAGE" >&2
+      return 1
+    }
+  fi
+  rm -rf "$STAGE"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -18,20 +35,22 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>Ember</string>
   <key>CFBundleIconFile</key><string>Ember</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.0.1</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>EmberReleaseName</key><string>$RELEASE</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 PLIST
-cp target/release/ember target/release/emberd target/release/ember-helper "$APP/Contents/Resources/bin/"
+BIN="${CARGO_TARGET_DIR:-target}/release"
+cp "$BIN/ember" "$BIN/emberd" "$BIN/ember-helper" "$APP/Contents/Resources/bin/"
 cp shell/install-helper.sh shell/uninstall-helper.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/uninstall-helper.sh"
 cp LICENSE "$APP/Contents/Resources/LICENSE"   # 许可随 app 分发，不露在 DMG 窗口
 
 # 应用图标：用户提供的 assets/ember-icon.png → iconset → icns
-ICONSET=dist/Ember.iconset
-rm -rf "$ICONSET"; mkdir -p "$ICONSET"
+ICONSET="$STAGE/Ember.iconset"
+mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" assets/ember-icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
   d=$((size * 2))
@@ -39,42 +58,72 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Ember.icns"
 
-# 引导背景
-swiftc -O scripts/make-dmg-background.swift -o dist/mkbg -framework AppKit
-./dist/mkbg dist/background.png
+# Pin the exact bytes authorized for installation. These files are also sealed by the bundle signature.
+{
+  echo 'enum EmberPayload { static let sha256: [String: String] = ['
+  for file in "$APP/Contents/Resources/"*.sh "$APP/Contents/Resources/bin/"*; do
+    digest=$(shasum -a 256 "$file" | cut -d' ' -f1)
+    printf '    "%s": "%s",\n' "$(basename "$file")" "$digest"
+  done
+  echo '] }'
+} > "$STAGE/EmberPayload.swift"
+swiftc -parse-as-library -O shell/*.swift "$STAGE/EmberPayload.swift" \
+  -o "$APP/Contents/MacOS/Ember" -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit
+strip -x "$APP/Contents/MacOS/Ember"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 
-# 读写 DMG → 布局 → 压缩只读（挂载点从 attach 输出解析，避免与已打开 DMG 撞名）
-RW=dist/ember-rw.dmg
-rm -f "$RW" dist/ember-0.0.1-beta.dmg
-hdiutil create -size 20m -fs HFS+ -volname "Ember 0.0.1-beta" -ov "$RW" >/dev/null
-MP=$(hdiutil attach "$RW" -nobrowse | grep -o '/Volumes/.*$' | tail -1)
-VN=$(basename "$MP")
+# 引导背景
+swiftc -O scripts/make-dmg-background.swift -o "$STAGE/mkbg" -framework AppKit
+"$STAGE/mkbg" "$STAGE/background.png"
+
+# Finder resolves disk aliases under /Volumes. hdiutil chooses an unused mountpoint.
+hdiutil create -size 20m -fs HFS+ -volname "Ember $RELEASE" "$RW" >/dev/null
+MP=$(hdiutil attach "$RW" -nobrowse | awk -F'\t' '$NF ~ /^\/Volumes\// { print $NF }')
+[[ "$MP" == /Volumes/* && -d "$MP" ]]
+MOUNTED=true
 cp -R "$APP" "$MP/"
 ln -s /Applications "$MP/Applications"
 mkdir -p "$MP/.background"
-cp dist/background.png "$MP/.background/background.png"
+cp "$STAGE/background.png" "$MP/.background/background.png"
 
-osascript <<EOF
-tell application "Finder"
-  tell disk "$VN"
-    open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    set bounds of container window to {100, 100, 760, 522}
-    set vo to icon view options of container window
-    set arrangement of vo to not arranged
-    set icon size of vo to 96
-    set background picture of vo to file ".background:background.png"
-    set position of item "Ember.app" of container window to {160, 210}
-    set position of item "Applications" of container window to {500, 210}
-    close
+osascript - "$MP" <<'EOF'
+on run argv
+  set mountAlias to (POSIX file (item 1 of argv)) as alias
+  set mountPath to POSIX path of mountAlias
+  set volumeName to name of (info for mountAlias)
+  tell application "Finder"
+    set buildDisk to disk volumeName
+    if (POSIX path of (buildDisk as alias)) is not mountPath then
+      repeat with candidate in (get every disk)
+        if (POSIX path of ((contents of candidate) as alias)) is mountPath then
+          set buildDisk to contents of candidate
+          exit repeat
+        end if
+      end repeat
+      if (POSIX path of (buildDisk as alias)) is not mountPath then error "无法确认构建卷"
+    end if
+    tell buildDisk
+      open
+      set current view of container window to icon view
+      set toolbar visible of container window to false
+      set statusbar visible of container window to false
+      set bounds of container window to {100, 100, 760, 522}
+      set vo to icon view options of container window
+      set arrangement of vo to not arranged
+      set icon size of vo to 96
+      set background picture of vo to file ".background:background.png"
+      set position of item "Ember.app" of container window to {160, 210}
+      set position of item "Applications" of container window to {500, 210}
+      close
+    end tell
   end tell
-end tell
+end run
 EOF
 sync
 hdiutil detach "$MP" >/dev/null
-hdiutil convert "$RW" -format UDZO -o dist/ember-0.0.1-beta.dmg >/dev/null
-rm -f "$RW"
-echo "DMG 产物: dist/ember-0.0.1-beta.dmg"
-ls -lh dist/ember-0.0.1-beta.dmg
+MOUNTED=false
+hdiutil convert "$RW" -format UDZO -o "$STAGE/final.dmg" >/dev/null
+hdiutil verify "$STAGE/final.dmg" >/dev/null
+mv -f "$STAGE/final.dmg" "$OUTPUT"
+ls -lh "$OUTPUT"

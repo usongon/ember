@@ -1,6 +1,7 @@
 #!/bin/bash
 # ember 验证 runbook：自动检查落报告文件；MacBook 物理项打印清单由人执行。
 # 用法: ./scripts/verify.sh   （报告: ~/ember-verify-report.txt）
+set -o pipefail
 REPORT="$HOME/ember-verify-report.txt"
 EMBER="$(command -v ember || echo ./target/release/ember)"
 {
@@ -19,7 +20,7 @@ launchctl list 2>/dev/null | grep -q com.usongon.ember && echo "  用户 LaunchA
 sudo -n launchctl list 2>/dev/null | grep -q com.usongon.ember.helper && echo "  root LaunchDaemon 已加载 ✓" || echo "  root LaunchDaemon 未加载（或需 sudo）"
 
 echo "[4] 当前状态"
-"$EMBER" status 2>&1 | sed 's/^/  /'
+"$EMBER" status --live 2>&1 | sed 's/^/  /'
 
 echo "[5] 诊断"
 "$EMBER" doctor 2>&1 | sed 's/^/  /'
@@ -28,7 +29,7 @@ echo "[6] 防闲置休眠 assertion（holding 时应有 caffeinate）"
 pmset -g assertions 2>/dev/null | grep -i caffeinate | sed 's/^/  /' || echo "  无 caffeinate assertion（当前非 holding 属正常）"
 
 echo "[7] 合盖开关当前值"
-pmset -g 2>/dev/null | grep -i disablesleep | sed 's/^/  /' || echo "  disablesleep 未显式设置"
+pmset -g 2>/dev/null | grep -iE '^[[:space:]]*SleepDisabled[[:space:]]' | sed 's/^/  /' || echo "  无法读到 SleepDisabled"
 
 echo "[8] 电池"
 pmset -g batt 2>/dev/null | sed 's/^/  /'

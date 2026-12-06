@@ -1,12 +1,15 @@
 //! 反应式纯函数求值（R1：非状态机）。时序记忆仅三量：grace 截止、守卫 latch、prev_working。
 use crate::evidence::SourceReport;
-use ember_proto::{BatteryStatus, ManualMode, Reason, Status};
+use ember_proto::{BatteryStatus, BlockedReason, ManualMode, Reason, Status};
 use std::time::{Duration, Instant};
 
 pub struct Params {
     pub grace: Duration,
     pub battery_threshold: u8,
     pub battery_hysteresis: u8,
+    pub keep_awake_on_battery: bool,
+    pub keep_awake_with_lid_closed: bool,
+    pub config_usable: bool,
 }
 
 pub struct Inputs {
@@ -29,11 +32,11 @@ pub struct Decision {
     pub desired_disablesleep: bool,
     pub warnings: Vec<String>,
     pub grace_until: Option<Instant>,
-    pub guard_latched: bool,
+    pub blocked_reason: Option<BlockedReason>,
 }
 
 fn idle(warnings: Vec<String>) -> Decision {
-    Decision { hold: false, status: Status::Idle, reasons: vec![], desired_disablesleep: false, warnings, grace_until: None, guard_latched: false }
+    Decision { hold: false, status: Status::Idle, reasons: vec![], desired_disablesleep: false, warnings, grace_until: None, blocked_reason: None }
 }
 
 /// 优先级：电池 veto > 手动覆盖 > 证据 OR > grace。
@@ -42,23 +45,36 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
 
     // 1 电池 veto（回差 latch）
     let was_latched = mem.guard_latched;
-    if !inputs.battery.charging && inputs.battery.percent < p.battery_threshold {
-        mem.guard_latched = true;
+    let battery = inputs.battery;
+    if !battery.stale {
+        match (battery.charging, battery.percent) {
+            (Some(true), _) => mem.guard_latched = false,
+            (Some(false), Some(level)) if level < p.battery_threshold => mem.guard_latched = true,
+            (Some(false), Some(level)) if level >= p.battery_threshold.saturating_add(p.battery_hysteresis).min(100) => mem.guard_latched = false,
+            _ => {}
+        }
     }
-    if mem.guard_latched
-        && (inputs.battery.charging
-            || inputs.battery.percent >= p.battery_threshold.saturating_add(p.battery_hysteresis))
-    {
-        mem.guard_latched = false;
-    }
-    if mem.guard_latched {
-        if !was_latched {
+    let blocked = if !p.config_usable {
+        Some(BlockedReason::InvalidConfig)
+    } else if mem.guard_latched {
+        Some(BlockedReason::LowBattery)
+    } else if battery.stale || battery.charging.is_none() {
+        Some(BlockedReason::BatteryUnknown)
+    } else if battery.charging == Some(false) && !p.keep_awake_on_battery {
+        Some(BlockedReason::BatteryPolicy)
+    } else {
+        None
+    };
+    if let Some(reason) = blocked {
+        if mem.guard_latched && !was_latched {
             warnings.push("[battery] 电量低于阈值，释放保持并恢复休眠".into());
         }
         mem.grace_until = None;
         mem.prev_working.clear();
-        return Decision { hold: false, status: Status::Blocked, reasons: vec![], desired_disablesleep: false, warnings, grace_until: None, guard_latched: true };
+        return Decision { status: Status::Blocked, blocked_reason: Some(reason), ..idle(warnings) };
     }
+
+    let protect_lid = p.keep_awake_with_lid_closed && battery.present == Some(true);
 
     // 2 手动覆盖
     match inputs.manual {
@@ -68,7 +84,7 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
             return Decision {
                 hold: true, status: Status::Holding,
                 reasons: vec![Reason { source: "manual".into(), tool: "ember".into(), task: "手动保持".into(), detail: String::new() }],
-                desired_disablesleep: true, warnings, grace_until: None, guard_latched: false,
+                desired_disablesleep: protect_lid, warnings, grace_until: None, blocked_reason: None,
             };
         }
         ManualMode::Off => {
@@ -85,7 +101,7 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
         mem.grace_until = None;
         mem.prev_working = working.iter().map(|r| r.source_id.clone()).collect();
         let reasons = working.iter().flat_map(|r| r.reasons.clone()).collect();
-        return Decision { hold: true, status: Status::Holding, reasons, desired_disablesleep: true, warnings, grace_until: None, guard_latched: false };
+        return Decision { hold: true, status: Status::Holding, reasons, desired_disablesleep: protect_lid, warnings, grace_until: None, blocked_reason: None };
     }
 
     // 4 无 Working：显式结束跳过 grace，沉默走 grace
@@ -98,13 +114,13 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
             mem.grace_until = None;
             return idle(warnings);
         }
-        let until = *mem.grace_until.get_or_insert(now + p.grace);
-        if now >= until {
+        mem.grace_until = mem.grace_until.or_else(|| now.checked_add(p.grace));
+        if mem.grace_until.is_some_and(|until| now >= until) {
             mem.prev_working.clear();
             mem.grace_until = None;
             return idle(warnings);
         }
-        return Decision { hold: true, status: Status::Grace, reasons: vec![], desired_disablesleep: true, warnings, grace_until: Some(until), guard_latched: false };
+        return Decision { hold: true, status: Status::Grace, reasons: vec![], desired_disablesleep: protect_lid, warnings, grace_until: mem.grace_until, blocked_reason: None };
     }
     idle(warnings)
 }
@@ -113,8 +129,8 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
 mod tests {
     use super::*;
 
-    fn params() -> Params { Params { grace: Duration::from_secs(60), battery_threshold: 20, battery_hysteresis: 5 } }
-    fn bat(percent: u8, charging: bool) -> BatteryStatus { BatteryStatus { percent, charging, veto: false } }
+    fn params() -> Params { Params { grace: Duration::from_secs(60), battery_threshold: 20, battery_hysteresis: 5, keep_awake_on_battery: true, keep_awake_with_lid_closed: true, config_usable: true } }
+    fn bat(percent: u8, charging: bool) -> BatteryStatus { BatteryStatus { percent: Some(percent), charging: Some(charging), present: Some(true), stale: false, veto: false } }
     fn report(id: &str, working: bool, explicit_end: bool) -> SourceReport {
         SourceReport { source_id: id.into(), working, explicit_end, reasons: if working { vec![Reason { source: id.into(), tool: "t".into(), task: "k".into(), detail: String::new() }] } else { vec![] }, warnings: vec![], agents: vec![] }
     }
@@ -206,6 +222,45 @@ mod tests {
         let mut m2 = Memory::default();
         let d2 = evaluate(&inputs(vec![], ManualMode::Auto, bat(5, true)), &mut m2, t, &params());
         assert_eq!(d2.status, Status::Idle); assert!(!m2.guard_latched);
+    }
+    #[test]
+    fn unknown_data_cannot_release_low_battery_latch() {
+        let t = Instant::now();
+        let mut m = Memory::default();
+        let run = |battery, m: &mut Memory| evaluate(&inputs(vec![], ManualMode::On, battery), m, t, &params());
+        assert_eq!(run(BatteryStatus::unknown(), &mut m).blocked_reason, Some(BlockedReason::BatteryUnknown));
+        run(bat(9, false), &mut m);
+        assert_eq!(run(BatteryStatus::unknown(), &mut m).blocked_reason, Some(BlockedReason::LowBattery));
+        assert!(!run(bat(22, false), &mut m).hold);
+        assert!(run(bat(9, true), &mut m).hold);
+    }
+    #[test]
+    fn battery_and_lid_policies_apply_to_manual_work_and_grace() {
+        let t = Instant::now();
+        let mut m = Memory::default();
+        let mut p = params();
+        p.keep_awake_on_battery = false;
+        p.keep_awake_with_lid_closed = false;
+        for mode in [ManualMode::On, ManualMode::Auto] {
+            let active = inputs(vec![report("lease", true, false)], mode, bat(80, false));
+            let d = evaluate(&active, &mut m, t, &p);
+            assert_eq!(d.blocked_reason, Some(BlockedReason::BatteryPolicy));
+            assert!(!d.hold && !d.desired_disablesleep);
+            let d = evaluate(&Inputs { battery: bat(80, true), ..active }, &mut m, t, &p);
+            assert!(d.hold && !d.desired_disablesleep);
+        }
+        let d = evaluate(&inputs(vec![], ManualMode::Auto, bat(80, true)), &mut m, t, &p);
+        assert_eq!(d.status, Status::Grace);
+        assert!(!d.desired_disablesleep);
+        p.config_usable = false;
+        assert_eq!(evaluate(&inputs(vec![], ManualMode::On, bat(80, true)), &mut m, t, &p).blocked_reason, Some(BlockedReason::InvalidConfig));
+    }
+    #[test]
+    fn desktop_hold_never_disables_system_sleep() {
+        let desktop = BatteryStatus { percent: None, charging: Some(true), present: Some(false), stale: false, veto: false };
+        let active = inputs(vec![report("lease", true, false)], ManualMode::Auto, desktop);
+        let d = evaluate(&active, &mut Memory::default(), Instant::now(), &params());
+        assert!(d.hold && !d.desired_disablesleep);
     }
     #[test]
     fn never_working_stays_idle() {

@@ -21,6 +21,14 @@ impl CaffeinateGuard {
         Ok(())
     }
 
+    pub fn protected(&mut self) -> Option<bool> {
+        if !self.is_alive() { return Some(false); }
+        let pid = self.child.as_ref()?.id();
+        let output = ember_proto::pmset::output(&["-g", "assertions"]).ok()?;
+        if !output.status.success() { return None; }
+        owns_idle_assertion(&String::from_utf8_lossy(&output.stdout), pid)
+    }
+
     pub fn kill(&mut self) {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
@@ -36,6 +44,15 @@ impl CaffeinateGuard {
     }
 }
 
+fn owns_idle_assertion(output: &str, pid: u32) -> Option<bool> {
+    let (_, owners) = output.split_once("Listed by owning process:")?;
+    let owner = format!("pid {pid}(caffeinate):");
+    Some(owners.lines().any(|line| {
+        line.trim_start().starts_with(&owner)
+            && line.split_whitespace().any(|token| token == "PreventUserIdleSystemSleep")
+    }))
+}
+
 impl Default for CaffeinateGuard {
     fn default() -> Self { Self::new() }
 }
@@ -43,6 +60,14 @@ impl Default for CaffeinateGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirms_only_this_childs_idle_assertion() {
+        let sample = "Assertion status system-wide:\n PreventUserIdleSystemSleep 1\nListed by owning process:\n pid 123(caffeinate): [0x1] 00:01:10 PreventUserIdleSystemSleep named: tool\n pid 12(caffeinate): [0x2] 00:01:10 PreventUserIdleDisplaySleep named: tool\n";
+        assert_eq!(owns_idle_assertion(sample, 123), Some(true));
+        assert_eq!(owns_idle_assertion(sample, 12), Some(false));
+        assert_eq!(owns_idle_assertion("unexpected", 123), None);
+    }
 
     #[test]
     fn spawn_watches_pid_and_kill_releases() {

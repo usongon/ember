@@ -1,0 +1,221 @@
+import Foundation
+import CryptoKit
+
+enum EmberService {
+    enum State { case absent, current, needsUpdate, needsRepair }
+    enum Failure: LocalizedError {
+        case cancelled
+        case operation(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .cancelled: return "已取消管理员授权。"
+            case .operation(let message): return message
+            }
+        }
+    }
+
+    private static let agent = "com.usongon.ember"
+    private static let helper = "com.usongon.ember.helper"
+    private static let bin = "/usr/local/bin"
+    private static let helperPath = "/Library/PrivilegedHelperTools/" + helper
+    private static let helperPlist = "/Library/LaunchDaemons/" + helper + ".plist"
+    private static let home = FileManager.default.homeDirectoryForCurrentUser.path
+    private static let agentPlist = home + "/Library/LaunchAgents/" + agent + ".plist"
+    private static let runtime = home + "/Library/Application Support/ember"
+    private static let guiJob = "gui/\(getuid())/\(agent)"
+    private static let systemJob = "system/" + helper
+    private static let binaries = [
+        "ember": bin + "/ember", "emberd": bin + "/emberd", "ember-helper": helperPath
+    ]
+
+    // The caller runs this off the main thread. The live CLI has its own IPC deadline.
+    private static func run(_ path: String, _ arguments: [String]) throws -> (code: Int32, output: String) {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    private static func job(_ target: String) -> String? {
+        guard let result = try? run("/bin/launchctl", ["print", target]), result.code == 0 else { return nil }
+        return result.output
+    }
+
+    private static func plistMatches(_ path: String, _ expected: [String: Any]) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let actual = try? PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary
+        else { return false }
+        return actual.isEqual(to: expected)
+    }
+
+    private static func metadata(_ path: String) -> stat? {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info : nil
+    }
+
+    private static func diskState() -> State {
+        let paths = Array(binaries.values) + [agentPlist, helperPlist]
+        let present = paths.compactMap { metadata($0) }
+        if present.isEmpty {
+            return job(guiJob) == nil && job(systemJob) == nil ? .absent : .needsRepair
+        }
+        for (name, path) in binaries {
+            guard let info = metadata(path), (info.st_mode & S_IFMT) == S_IFREG else { continue }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else {
+                return .needsRepair
+            }
+            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard hash == EmberPayload.sha256[name] else { return .needsUpdate }
+        }
+
+        guard present.count == paths.count,
+              present.allSatisfy({ ($0.st_mode & S_IFMT) == S_IFREG }),
+              [helperPath, helperPlist].allSatisfy({ path in
+                  guard let info = metadata(path) else { return false }
+                  return info.st_uid == 0 && (info.st_mode & 0o022) == 0
+              }),
+              binaries.values.allSatisfy(FileManager.default.isExecutableFile(atPath:))
+        else { return .needsRepair }
+
+        let agentOK = plistMatches(agentPlist, [
+            "Label": agent, "ProgramArguments": [bin + "/emberd"], "RunAtLoad": true,
+            "KeepAlive": true, "StandardErrorPath": runtime + "/emberd.log"
+        ])
+        let helperOK = plistMatches(helperPlist, [
+            "Label": helper, "ProgramArguments": [helperPath, runtime + "/ember.sock"],
+            "RunAtLoad": true, "KeepAlive": true
+        ])
+        return agentOK && helperOK ? .current : .needsUpdate
+    }
+
+    private struct LiveStatus: Decodable {
+        struct Helper: Decodable {
+            let connected: Bool
+            let version: String?
+            let actual: Bool?
+            let last_error: String?
+        }
+        let daemon_version: String
+        let desired_disablesleep: Bool
+        let helper: Helper
+    }
+
+    private static func liveProblem() -> String? {
+        for label in [guiJob, systemJob] {
+            guard let description = job(label),
+                  description.components(separatedBy: .newlines).contains(where: {
+                      $0.trimmingCharacters(in: .whitespaces) == "state = running"
+                  }) else { return "launchd 尚未运行 \(label)。" }
+        }
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              let cli = Bundle.main.resourceURL?.appendingPathComponent("bin/ember"),
+              let response = try? run(cli.path, ["status", "--live", "--json"]),
+              response.code == 0,
+              let status = try? JSONDecoder().decode(LiveStatus.self, from: Data(response.output.utf8))
+        else { return "守护进程未通过实时连接返回状态。" }
+        guard status.daemon_version == version else { return "守护进程仍在运行旧版本。" }
+        guard status.helper.connected, status.helper.version == version else {
+            return "电源助手尚未连接，或仍在运行旧版本。"
+        }
+        if let error = status.helper.last_error { return "电源助手报告错误：\(error)" }
+        guard status.helper.actual == status.desired_disablesleep else { return "电源助手尚未确认当前设置。" }
+        return nil
+    }
+
+    private static func waitForServices(seconds: TimeInterval) -> String? {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while let problem = liveProblem() {
+            if ProcessInfo.processInfo.systemUptime >= deadline { return problem }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        return nil
+    }
+
+    static func inspect() -> State {
+        let disk = diskState()
+        guard disk == .current else { return disk }
+        return waitForServices(seconds: 4) == nil ? .current : .needsRepair
+    }
+
+    static func install() throws {
+        try authorize(script: "install-helper.sh")
+        guard diskState() == .current else {
+            throw Failure.operation("后台文件与此版本不一致。请点修复，再检查安装权限。")
+        }
+        if let problem = waitForServices(seconds: 15) {
+            throw Failure.operation("\(problem) 请检查系统设置中的后台项目，然后点修复。")
+        }
+    }
+
+    static func uninstall() throws {
+        try authorize(script: "uninstall-helper.sh")
+        guard diskState() == .absent else {
+            throw Failure.operation("仍有 Ember 后台文件或服务。请重试卸载。")
+        }
+    }
+
+    private static func quote(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func authorize(script: String) throws {
+        guard let resources = Bundle.main.resourceURL else { throw Failure.operation("找不到 Ember 安装资源。") }
+        let payloads = ["install-helper.sh", "uninstall-helper.sh", "ember", "emberd", "ember-helper"]
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            throw Failure.operation("安装包缺少后台服务版本。请重新复制 Ember.app。")
+        }
+        var arguments = [resources.path, String(getuid()), script, version]
+        for name in payloads {
+            guard let hash = EmberPayload.sha256[name], hash.count == 64, hash.allSatisfy(\.isHexDigit) else {
+                throw Failure.operation("安装包缺少 \(name) 的校验信息。请重新复制 Ember.app。")
+            }
+            arguments += [hash]
+        }
+
+        // Read bundle files as the login user, then authenticate the copies inside a private,
+        // root-owned directory against digests embedded in the running GUI at build time.
+        let bootstrap = #"""
+        set -eu
+        umask 077
+        stage=$(/usr/bin/mktemp -d /private/tmp/com.usongon.ember.XXXXXXXX)
+        trap '/bin/rm -rf "$stage"' EXIT
+        resources=$1
+        uid=$2
+        script=$3
+        version=$4
+        shift 4
+        for name in install-helper.sh uninstall-helper.sh ember emberd ember-helper; do
+            case "$name" in *.sh) path="$resources/$name";; *) path="$resources/bin/$name";; esac
+            /usr/bin/sudo -n -H -u "#$uid" /bin/cat "$path" > "$stage/$name"
+            digest=$(/usr/bin/shasum -a 256 "$stage/$name")
+            if [ "${digest%% *}" != "$1" ]; then
+                echo "安装包中的 $name 校验失败。请重新复制 Ember.app。" >&2
+                exit 1
+            fi
+            shift
+        done
+        /bin/chmod 711 "$stage"
+        /bin/chmod 755 "$stage/ember" "$stage/emberd"
+        /bin/bash "$stage/$script" "$uid" "$version"
+        """#
+        let command = "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash -c " +
+            ([bootstrap, "ember"] + arguments).map(quote).joined(separator: " ")
+        let appleScript = """
+        on run argv
+            do shell script (item 1 of argv) with administrator privileges
+        end run
+        """
+        let result = try run("/usr/bin/osascript", ["-e", appleScript, command])
+        guard result.code != 0 else { return }
+        if result.output.contains("(-128)") { throw Failure.cancelled }
+        let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        throw Failure.operation(detail.isEmpty ? "后台服务操作失败。请重试。" : detail)
+    }
+}

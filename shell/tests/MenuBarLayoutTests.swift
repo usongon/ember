@@ -1,0 +1,151 @@
+import AppKit
+import SwiftUI
+
+// Stand in for the installer so this process cannot touch the installed services.
+enum EmberService {
+    enum State { case absent, current, needsUpdate, needsRepair }
+    enum Failure: Error { case cancelled }
+    static func install() throws { throw Failure.cancelled }
+    static func uninstall() throws { throw Failure.cancelled }
+    static func inspect() -> State {
+        setFixture("grace")
+        Task { @MainActor in await MenuBarLayoutTests().run() }
+        return .current
+    }
+}
+
+private func setFixture(_ status: String, agents: Int = 0) {
+    let rows: [[String: Any]] = (0..<agents).map { ["name": "Tool \($0)", "sessions": 1] }
+    let snapshot: [String: Any] = [
+        "status": status, "hold": status != "idle", "idle_protected": status != "idle",
+        "manual": "auto", "agents": rows, "desired_disablesleep": false, "daemon_version": "0.0.1",
+        "helper": ["connected": true, "version": "0.0.1", "actual": false] as [String: Any],
+        "battery": ["present": false]
+    ]
+    let file = Bundle.main.resourceURL!.appendingPathComponent("status.json")
+    try! JSONSerialization.data(withJSONObject: snapshot).write(to: file, options: .atomic)
+}
+
+@MainActor private final class MenuBarLayoutTests: NSObject {
+    private var popover: NSPopover?
+    private var shortcutMenus = 0
+
+    private func require(_ condition: Bool, _ message: String) {
+        if !condition { print("FAIL: \(message)"); exit(1) }
+    }
+
+    private func wait(for description: String, until condition: () -> Bool) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while !condition() {
+            require(ProcessInfo.processInfo.systemUptime < deadline, "timed out waiting for \(description)")
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    private func statusButton(in view: NSView) -> NSStatusBarButton? {
+        if let button = view as? NSStatusBarButton { return button }
+        for child in view.subviews {
+            if let button = statusButton(in: child) { return button }
+        }
+        return nil
+    }
+
+    private var button: NSStatusBarButton? {
+        for window in NSApp.windows {
+            if let view = window.contentView, let button = statusButton(in: view) { return button }
+        }
+        return nil
+    }
+
+    private func click(right: Bool = false, control: Bool = false) {
+        let button = button!
+        let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+        let types: [NSEvent.EventType] = right ? [.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp]
+        for type in types {
+            let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: control ? [.control] : [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: button.window!.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            NSApp.postEvent(event, atStart: false)
+        }
+    }
+
+    @objc private func panelShown(_ note: Notification) { popover = note.object as? NSPopover }
+
+    private func checkLayout(_ state: String) {
+        let panel = popover!, view = panel.contentViewController!.view, window = view.window!
+        let button = button!, anchor = button.window!.convertToScreen(button.convert(button.bounds, to: nil))
+        let content = window.convertToScreen(view.convert(view.bounds, to: nil))
+        // Allow for AppKit window chrome. The arrow must stay at the button as content grows or shrinks.
+        let gap = anchor.minY - window.frame.maxY
+        print("\(state): icon-to-panel gap \(gap), content \(content.height), popover \(panel.contentSize.height)")
+        require(abs(gap) <= 8 && (window.frame.minX...window.frame.maxX).contains(anchor.midX), "\(state): detached from icon")
+        require(window.frame.insetBy(dx: -1, dy: -1).contains(content), "\(state): clipped panel content")
+        require(abs(content.height - panel.contentSize.height) <= 1, "\(state): stale popover size")
+        require(abs(content.height - view.fittingSize.height) <= 1, "\(state): panel too small for its rows")
+    }
+
+    @objc private func shortcutOpened(_ note: Notification) {
+        guard let menu = note.object as? NSMenu, menu.items.contains(where: { $0.title == "退出菜单栏" }) else { return }
+        // AppKit tracks menus in a nested run loop. Inspect the window after it appears.
+        let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkShortcut(_:)), userInfo: menu, repeats: false)
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    @objc private func checkShortcut(_ timer: Timer) {
+        let menu = timer.userInfo as! NSMenu
+        let button = button!, icon = button.window!.convertToScreen(button.convert(button.bounds, to: nil))
+        let positioned = NSApp.windows.contains { w in
+            w.isVisible && w !== button.window && abs(w.frame.width - menu.size.width) <= 8 &&
+                abs(w.frame.height - menu.size.height) <= 8 && (w.frame.minX...w.frame.maxX).contains(icon.midX) &&
+                (0...12).contains(icon.minY - w.frame.maxY)
+        }
+        require(positioned && menu.item(withTitle: "退出菜单栏")?.isEnabled == true, "shortcut menu misplaced or Quit unavailable")
+        shortcutMenus += 1
+        menu.cancelTracking()
+    }
+
+    func run() async {
+        let watchdog = Timer(timeInterval: 30, repeats: false) { _ in print("FAIL: menu test timed out"); exit(1) }
+        RunLoop.main.add(watchdog, forMode: .common)
+        NotificationCenter.default.addObserver(self, selector: #selector(panelShown(_:)), name: NSPopover.didShowNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(shortcutOpened(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
+        await wait(for: "status button") { self.button != nil }
+        // Start with cached grace, as when the user opens an already running app.
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        click()
+        await wait(for: "left panel") { self.popover?.isShown == true }
+        let host = popover!.contentViewController as! NSHostingController<MenuPanel>
+        let model = host.rootView.model
+        checkLayout("waiting for refresh")
+        await wait(for: "initial grace") { model.live?.status == "grace" }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        checkLayout("opening into grace")
+        for (status, count) in [("holding", 6), ("idle", 0), ("grace", 0), ("holding", 2)] {
+            setFixture(status, agents: count)
+            model.refresh(force: true)
+            await wait(for: status) { model.live?.status == status && model.live?.agents.count == count }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            checkLayout("\(status)/\(count)")
+        }
+        let fixture = Bundle.main.resourceURL!.appendingPathComponent("status.json")
+        try! FileManager.default.removeItem(at: fixture)
+        model.refresh(force: true)
+        await wait(for: "backend offline") { model.live == nil && !model.checking }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        checkLayout("offline")
+        setFixture("holding", agents: 2)
+        click(right: true)
+        await wait(for: "right menu") { self.shortcutMenus == 1 }
+        // Let AppKit finish tracking and treat each click as a separate gesture.
+        try? await Task.sleep(nanoseconds: UInt64(NSEvent.doubleClickInterval * 1_000_000_000))
+        click(control: true)
+        await wait(for: "Control-click menu") { self.shortcutMenus == 2 }
+        try? await Task.sleep(nanoseconds: UInt64(NSEvent.doubleClickInterval * 1_000_000_000))
+        click()
+        await wait(for: "reopened panel") { self.popover?.isShown == true && model.live?.status == "holding" }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        checkLayout("reopened")
+        print("Menu bar layout checks passed")
+        exit(0)
+    }
+}

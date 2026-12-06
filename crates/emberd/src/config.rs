@@ -1,7 +1,9 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::time::SystemTime;
 
 /// IDE 宿主进程名单（R5 配置期守卫）。匹配 basename，大小写敏感按 macOS 实际进程名。
 // shortcut: 名单硬编码, 需要扩展时加 config extra_ide_hosts 项
@@ -49,6 +51,8 @@ pub struct Config {
     #[serde(default = "d_grace")] pub grace_secs: u64,
     #[serde(default = "d_threshold")] pub battery_threshold: u8,
     #[serde(default = "d_hyst")] pub battery_hysteresis: u8,
+    #[serde(default = "d_true")] pub keep_awake_on_battery: bool,
+    #[serde(default = "d_true")] pub keep_awake_with_lid_closed: bool,
     #[serde(default)] pub process_rules: Vec<ProcessRule>,
     #[serde(default)] pub file_rules: Vec<FileRule>,
     #[serde(default = "d_ttl")] pub lease_default_ttl_secs: u32,
@@ -66,18 +70,11 @@ impl Default for Config {
         Config {
             tick_secs: d_tick(), grace_secs: d_grace(), battery_threshold: d_threshold(),
             battery_hysteresis: d_hyst(), process_rules: vec![], file_rules: vec![],
+            keep_awake_on_battery: true, keep_awake_with_lid_closed: true,
             lease_default_ttl_secs: d_ttl(), lease_max_lifetime_secs: d_max(),
             preset_freshness_secs: d_preset_fresh(), disabled_presets: vec![], notify: d_notify(),
         }
     }
-}
-
-/// 保存配置到 TOML（设置窗口经 CLI 调用）。
-pub fn save(path: &Path, cfg: &Config) -> Result<()> {
-    validate(cfg)?;
-    let text = toml::to_string_pretty(cfg).map_err(|e| Error::Config(format!("序列化失败：{e}")))?;
-    std::fs::write(path, text).map_err(|e| Error::Config(format!("写入 {} 失败：{e}", path.display())))?;
-    Ok(())
 }
 
 fn basename(s: &str) -> &str {
@@ -130,26 +127,117 @@ pub fn validate(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn load(path: &Path) -> Result<Config> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| Error::Config(format!("读取 {} 失败：{e}", path.display())))?;
-    let cfg: Config = toml::from_str(&text)
+fn parse(text: &str) -> Result<Config> {
+    let cfg: Config = toml::from_str(text)
         .map_err(|e| Error::Config(format!("TOML 解析失败：{e}")))?;
     validate(&cfg)?;
     Ok(cfg)
 }
 
-/// tick 内 mtime 检查热重载：失败保旧配置 + warning（不 crash）。
+fn read_source(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(e) => Err(Error::Config(format!("读取 {} 失败：{e}", path.display()))),
+    }
+}
+
+pub fn load(path: &Path) -> Result<Config> {
+    match read_source(path)? {
+        Some(text) => parse(&text),
+        None => Ok(Config::default()),
+    }
+}
+
+fn patched_text(text: &str, patch: &serde_json::Map<String, serde_json::Value>) -> Result<String> {
+    let current = serde_json::to_value(parse(text)?)?;
+    let mut document: toml_edit::DocumentMut = text.parse()
+        .map_err(|e| Error::Config(format!("TOML 解析失败：{e}")))?;
+    // 使用配置类型转换 JSON，例如 presence 规则的 threshold_percent 可以为 null。
+    let typed: Config = serde_json::from_value(serde_json::Value::Object(patch.clone()))
+        .map_err(|e| Error::Config(format!("配置无效：{e}")))?;
+    let normalized = serde_json::to_value(&typed)?;
+    let changes = toml_edit::ser::to_document(&typed)
+        .map_err(|e| Error::Config(format!("配置无效：{e}")))?;
+    let mut changed = false;
+    for (key, mut value) in changes.into_table() {
+        let key = key.as_str();
+        if !patch.contains_key(key) { continue; }
+        if document.contains_key(key) && current[key] == normalized[key] { continue; }
+        let old = document.get(key).and_then(toml_edit::Item::as_value);
+        if let (Some(old), Some(new)) = (old, value.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        document[key] = value;
+        changed = true;
+    }
+    if !changed { return Ok(text.to_owned()); }
+    let updated = document.to_string();
+    parse(&updated)?;
+    Ok(updated)
+}
+
+/// 所有设置客户端在同一把锁下合并最新文件。锁与目标文件分开，原子替换后仍然有效。
+pub fn apply_patch(path: &Path, patch: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+    let path = if path.is_symlink() { path.canonicalize()? } else { path.to_owned() };
+    let parent = path.parent().ok_or_else(|| Error::Config("配置目录无效".into()))?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .open(path.with_added_extension("lock"))?;
+    lock.lock()?;
+    let original = read_source(&path)?;
+    let text = original.as_deref().unwrap_or("");
+    let updated = patched_text(text, patch)?;
+    if updated == text { return Ok(()); }
+    let permissions = if original.is_some() {
+        Some(OpenOptions::new().write(true).open(&path)?.metadata()?.permissions())
+    } else { None };
+    let tmp = path.with_added_extension(format!("{}.pending", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(updated.as_bytes())?;
+        if let Some(mode) = permissions { file.set_permissions(mode)?; }
+        file.sync_all()?;
+        // 编辑器可能没有使用这把锁。检测到变化后保留其内容，由用户重试。
+        if read_source(&path)? != original {
+            return Err(Error::Config("配置文件在保存期间已修改，请重试".into()));
+        }
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ConfigRevision {
+    Missing,
+    File { device: u64, inode: u64, changed_sec: i64, changed_nsec: i64 },
+}
+
+/// ctime 包括权限变化，inode 可识别保留 mtime 的编辑器原子替换。
 pub fn reload_if_changed(
-    path: &Path, cfg: &mut Config, last: &mut Option<SystemTime>, warnings: &mut Vec<String>,
-) {
-    let Ok(meta) = std::fs::metadata(path) else { return };
-    let Ok(m) = meta.modified() else { return };
-    if *last == Some(m) { return; }
-    *last = Some(m);
+    path: &Path, cfg: &mut Config, last: &mut Option<ConfigRevision>, warnings: &mut Vec<String>,
+) -> Option<bool> {
+    let revision = match fs::metadata(path) {
+        Ok(m) => ConfigRevision::File {
+            device: m.dev(), inode: m.ino(), changed_sec: m.ctime(), changed_nsec: m.ctime_nsec(),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => ConfigRevision::Missing,
+        Err(e) => {
+            *last = None;
+            warnings.push(format!("[config] 无法访问 {}：{e}", path.display()));
+            return Some(false);
+        }
+    };
+    if *last == Some(revision) { return None; }
+    *last = Some(revision);
     match load(path) {
-        Ok(c) => *cfg = c,
-        Err(e) => warnings.push(format!("[config] 热重载失败，保留旧配置：{e}")),
+        Ok(c) => { *cfg = c; Some(true) }
+        Err(e) => {
+            warnings.push(format!("[config] 热重载失败，保留旧配置：{e}"));
+            Some(false)
+        }
     }
 }
 
@@ -246,5 +334,26 @@ mod tests {
         assert_eq!(cfg.grace_secs, 30, "非法配置应保留旧值");
         assert_eq!(w.len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn reload_detects_editor_replacements_with_original_mtime() {
+        let dir = std::env::temp_dir().join(format!("ember-reload-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "notify = false").unwrap();
+        let mut cfg = Config::default();
+        let mut last = None;
+        let mut warnings = Vec::new();
+        assert_eq!(reload_if_changed(&path, &mut cfg, &mut last, &mut warnings), Some(true));
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, "notify = true").unwrap();
+        fs::File::open(&replacement).unwrap().set_modified(modified).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        let reloaded = reload_if_changed(&path, &mut cfg, &mut last, &mut warnings);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reloaded, Some(true));
+        assert!(cfg.notify);
     }
 }

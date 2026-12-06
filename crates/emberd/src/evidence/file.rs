@@ -1,8 +1,10 @@
 //! file 源：glob + mtime 新鲜度。类型上无 Idle（无写入≠空闲，长网络等待是正常 working）。
 use crate::config::FileRule;
 use crate::evidence::{EvidenceSource, SourceReport};
+use super::transcript::{Format, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -80,13 +82,14 @@ fn glob_ext(glob: &str) -> Option<String> {
 
 pub struct FileSource {
     rules: Vec<FileRule>,
+    transcripts: Transcripts,
     cached_agents: Vec<(String, usize)>,
     last_count_at: Option<DateTime<Utc>>,
 }
 
 impl FileSource {
     pub fn new(rules: Vec<FileRule>) -> Self {
-        FileSource { rules, cached_agents: vec![], last_count_at: None }
+        FileSource { rules, transcripts: Transcripts::default(), cached_agents: vec![], last_count_at: None }
     }
 }
 
@@ -129,8 +132,11 @@ fn agent_label(path: &str) -> &'static str {
 impl EvidenceSource for FileSource {
     fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
         let now_sys: SystemTime = now.into();
-        let need_count = self.last_count_at.map(|t| (now - t).num_seconds() >= COUNT_INTERVAL_SECS).unwrap_or(true);
-        let mut counts: Vec<(String, usize)> = vec![];
+        let need_count = self.cached_agents.is_empty() || self.last_count_at
+            .map(|t| (now - t).num_seconds() >= COUNT_INTERVAL_SECS).unwrap_or(true);
+        let mut sessions = Vec::new();
+        let mut recent = HashSet::new();
+        let mut older_codex_files = Vec::new();
         let mut reasons = vec![];
         let mut working = false;
         for rule in &self.rules {
@@ -139,6 +145,7 @@ impl EvidenceSource for FileSource {
             if !base.exists() { continue; }
             let pattern = full.strip_prefix(&base).unwrap_or(Path::new("")).to_string_lossy().to_string();
             let ext = glob_ext(&rule.glob);
+            let format = Format::for_directory(&base);
             let mut files = vec![];
             walk_files(&base, &mut files);
             let window = Duration::from_secs(rule.freshness_window_secs);
@@ -150,26 +157,48 @@ impl EvidenceSource for FileSource {
                 let Ok(meta) = std::fs::metadata(&f) else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
                 if now_sys.duration_since(mtime).map(|d| d <= window).unwrap_or(false) {
+                    let session = match format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
+                        Some(format) => {
+                            if need_count { recent.insert(f.clone()); }
+                            let Some(id) = self.transcripts.active_session(format, &f, &meta) else { continue };
+                            id
+                        }
+                        None => f.to_string_lossy().into_owned(),
+                    };
                     working = true;
                     let name = agent_label(&f.display().to_string()).to_string();
                     if reasons.is_empty() {
                         reasons.push(Reason { source: "file".into(), tool: name.clone(), task: rel, detail: f.display().to_string() });
                     }
                     if need_count {
-                        match counts.iter_mut().find(|(n, _)| *n == name) {
-                            Some((_, c)) => *c += 1,
-                            None => counts.push((name, 1)),
-                        }
+                        sessions.push((name, session));
                     } else {
                         break; // 只需 working：短路
                     }
+                } else if need_count && matches!(format, Some(Format::Codex)) {
+                    older_codex_files.push(f);
                 }
             }
             if !need_count && working { break; }
         }
         if need_count {
-            self.cached_agents = counts;
+            let parents = self.transcripts.codex_parents(&older_codex_files);
+            let mut chats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (name, session) in &sessions {
+                let mut root = session.as_str();
+                if name == "Codex" {
+                    for _ in 0..parents.len() {
+                        let Some(parent) = parents.get(root) else { break };
+                        root = parent;
+                    }
+                }
+                chats.entry(name.clone()).or_default().insert(root.to_owned());
+            }
+            self.cached_agents = chats.into_iter().map(|(name, ids)| (name, ids.len())).collect();
+            self.transcripts.retain(&recent);
             self.last_count_at = Some(now);
+        } else if !working {
+            self.cached_agents.clear();
         }
         // R2 类型约束：file 源只能 Working/Unknown，类型上无 Idle。
         let verdict = if working { ember_proto::FileVerdict::Working } else { ember_proto::FileVerdict::Unknown };
@@ -221,6 +250,103 @@ mod tests {
         assert_eq!(agent_label("/Users/x/.qoder/projects/a.jsonl"), "Qoder");
         assert_eq!(agent_label("/Users/x/.codebuddy/projects/a.jsonl"), "WorkBuddy");
         assert_eq!(agent_label("/other/path.jsonl"), "transcript");
+    }
+
+    #[test]
+    fn codex_counts_running_chats_instead_of_recent_rollout_files() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()).join(".codex/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_turn = |id: &str, parent: Option<&str>, end: Option<&str>| {
+            let mut meta = serde_json::json!({"id": id, "source": "vscode"});
+            if let Some(parent) = parent {
+                meta["source"] = serde_json::json!({"subagent": {"thread_spawn": {"parent_thread_id": parent}}});
+                meta["parent_thread_id"] = parent.into();
+            }
+            let mut rows = vec![serde_json::json!({"type":"session_meta", "payload":meta}),
+                                serde_json::json!({"type":"event_msg","payload":{"type":"task_started"}})];
+            if let Some(end) = end {
+                rows.push(serde_json::json!({"type":"event_msg","payload":{"type":end}}));
+            }
+            let log = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+            std::fs::write(dir.join(format!("{id}.jsonl")), log + "\n").unwrap();
+        };
+        write_turn("chat-a", None, None);
+        write_turn("worker", Some("chat-a"), None);
+        write_turn("nested", Some("worker"), None);
+        write_turn("review", Some("chat-a"), Some("task_complete"));
+        write_turn("aborted", None, Some("turn_aborted"));
+        write_turn("chat-b", None, None);
+        let mut source = FileSource::new(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180,
+        }]);
+        let report = source.evaluate(Utc::now());
+        assert!(report.working);
+        assert_eq!(report.agents, [("Codex".into(), 2)]);
+        // An active nested worker still protects its parent chat after the parent turn ends.
+        write_turn("chat-a", None, Some("task_complete"));
+        write_turn("worker", Some("chat-a"), Some("task_complete"));
+        write_turn("chat-b", None, Some("task_complete"));
+        let report = source.evaluate(Utc::now() + chrono::Duration::seconds(11));
+        assert!(report.working);
+        assert_eq!(report.agents, [("Codex".into(), 1)]);
+        // A cold start can also see an active grandchild whose intermediate log is already stale.
+        write_turn("chat-a", None, None);
+        let worker = std::fs::File::options().write(true).open(dir.join("worker.jsonl")).unwrap();
+        worker.set_modified(SystemTime::now() - Duration::from_secs(300)).unwrap();
+        let mut cold = FileSource::new(source.rules.clone());
+        assert_eq!(cold.evaluate(Utc::now()).agents, [("Codex".into(), 1)]);
+        std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn qoder_end_turn_drops_session_even_while_log_is_fresh() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()).join(".qoder/projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = std::fs::File::create(dir.join("chat.jsonl")).unwrap();
+        let mut source = FileSource::new(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180,
+        }]);
+        let append = |log: &mut std::fs::File, record: serde_json::Value| writeln!(log, "{record}").unwrap();
+        append(&mut log, serde_json::json!({"sessionId":"chat","type":"assistant","message":{"stop_reason":"tool_use"}}));
+        assert!(source.evaluate(Utc::now()).working);
+        append(&mut log, serde_json::json!({"sessionId":"chat","type":"assistant","message":{"stop_reason":"end_turn"}}));
+        append(&mut log, serde_json::json!({"sessionId":"chat","type":"active-leaf"}));
+        let report = source.evaluate(Utc::now());
+        assert!(!report.working);
+        assert!(report.agents.is_empty());
+        log.write_all(br#"{"sessionId":"chat","type":"us"#).unwrap();
+        assert!(!source.evaluate(Utc::now()).working);
+        log.write_all(b"er\",\"message\":{}}\n").unwrap();
+        assert!(source.evaluate(Utc::now()).working);
+        // A replaced or truncated transcript must discard its previous cursor.
+        drop(log);
+        let mut log = std::fs::File::create(dir.join("chat.jsonl")).unwrap();
+        append(&mut log, serde_json::json!({"sessionId":"chat","type":"user","message":{"role":"user"}}));
+        let report = source.evaluate(Utc::now() + chrono::Duration::seconds(11));
+        assert_eq!(report.agents, [("Qoder".into(), 1)]);
+        std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn opening_or_renaming_a_chat_without_a_turn_is_not_activity() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let cases = [
+            (".codex/sessions", r#"{"type":"session_meta","payload":{"id":"new","source":"vscode"}}"#),
+            (".qoder/projects", r#"{"type":"active-leaf","sessionId":"new"}"#),
+        ];
+        for (subdir, metadata) in cases {
+            let dir = root.join(subdir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("new.jsonl"), metadata).unwrap();
+            let mut source = FileSource::new(vec![FileRule {
+                glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180,
+            }]);
+            let report = source.evaluate(Utc::now());
+            assert!(!report.working, "{subdir}");
+            assert!(report.agents.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn missing_path_silent_unknown() {

@@ -1,85 +1,76 @@
-//! ember-helper：root 最小 bin（R3 代码路径边界：只触 codec + pmset + 连接看门狗）。
-//! 启动无条件置 0（pmset 重启粘性防护）；daemon EOF → 即时还原 0；连接活性 = 看门狗（零轮询）。
-use ember_proto::{codec, HelperMsg};
+//! Root helper. Clear the system-wide setting before accepting a session and
+//! on every disconnect. A successful write requires a matching OS read-back.
+use ember_proto::{codec, sleep_disabled, HelperMsg};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::process::Command;
 use std::time::Duration;
 
-/// 可测试执行器抽象（mock 断言调用序列）。
 trait SleepExec {
-    fn set(&self, disabled: bool) -> Result<bool, String>;
+    fn set(&self, disabled: bool) -> Result<(), String>;
     fn current(&self) -> Option<bool>;
 }
 
 struct PmsetExec;
 impl SleepExec for PmsetExec {
-    fn set(&self, disabled: bool) -> Result<bool, String> {
-        let out = Command::new("/usr/bin/pmset")
-            .args(["-a", "disablesleep", if disabled { "1" } else { "0" }])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(disabled)
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    fn set(&self, disabled: bool) -> Result<(), String> {
+        let out = ember_proto::pmset::output(&["-a", "disablesleep", if disabled { "1" } else { "0" }]).map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(()) } else {
+            Err(format!("pmset {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
         }
     }
     fn current(&self) -> Option<bool> {
-        let out = Command::new("/usr/bin/pmset").args(["-g"]).output().ok()?;
-        let s = String::from_utf8_lossy(&out.stdout);
-        for line in s.lines() {
-            let l = line.trim();
-            if l.starts_with("disablesleep") {
-                return Some(l.split_whitespace().last()? == "1");
-            }
-        }
-        Some(false)
+        let out = ember_proto::pmset::output(&["-g"]).ok()?;
+        if !out.status.success() { return None; }
+        sleep_disabled(&String::from_utf8_lossy(&out.stdout))
     }
 }
 
-fn session(stream: UnixStream, exec: &dyn SleepExec) -> Result<(), String> {
-    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
+fn apply(exec: &dyn SleepExec, disabled: bool) -> HelperMsg {
+    let write = exec.set(disabled);
+    let actual = exec.current();
+    let error = write.err().or_else(|| {
+        (actual != Some(disabled)).then(|| format!("SleepDisabled 读回值 {actual:?}，期望 {disabled}"))
+    });
+    HelperMsg::Ack { actual, error }
+}
+
+fn session(mut stream: UnixStream, exec: &dyn SleepExec) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
     let hello = HelperMsg::Hello { version: env!("CARGO_PKG_VERSION").to_string() };
-    writer.write_all(codec::encode_line(&hello).as_bytes()).map_err(|e| e.to_string())?;
-    writer.flush().map_err(|e| e.to_string())?;
+    stream.write_all(codec::encode_line(&hello).as_bytes())?;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("daemon EOF".into());
-        }
+        if reader.read_line(&mut line)? == 0 { return Ok(()); }
         if let Ok(HelperMsg::SetSleep { disabled }) = codec::decode_line::<HelperMsg>(&line) {
-            let ack = match exec.set(disabled) {
-                Ok(actual) => HelperMsg::Ack { actual, error: None },
-                Err(e) => HelperMsg::Ack { actual: exec.current().unwrap_or(!disabled), error: Some(e) },
-            };
-            writer.write_all(codec::encode_line(&ack).as_bytes()).map_err(|e| e.to_string())?;
-            writer.flush().map_err(|e| e.to_string())?;
+            let ack = apply(exec, disabled);
+            stream.write_all(codec::encode_line(&ack).as_bytes())?;
         }
     }
 }
 
-/// 启动无条件先置 0（pmset 重启粘性防护）。独立函数便于真测试。
-fn startup(exec: &dyn SleepExec) {
-    let _ = exec.set(false);
+fn restore_sleep(exec: &dyn SleepExec, wait: impl Fn()) {
+    loop {
+        match apply(exec, false) {
+            HelperMsg::Ack { error: None, .. } => return,
+            HelperMsg::Ack { error: Some(e), .. } => eprintln!("[helper] 恢复休眠失败，将重试：{e}"),
+            _ => unreachable!(),
+        }
+        wait();
+    }
 }
 
 fn run(sock: &str, exec: &dyn SleepExec) {
-    startup(exec);
+    let backoff = || std::thread::sleep(Duration::from_secs(2));
+    restore_sleep(exec, backoff);
     loop {
-        match UnixStream::connect(sock) {
-            Ok(stream) => {
-                if let Err(e) = session(stream, exec) {
-                    eprintln!("[helper] 会话结束：{e}");
-                }
-                // EOF/错误 → 即时还原 0（连接活性看门狗）
-                let _ = exec.set(false);
+        if let Ok(stream) = UnixStream::connect(sock) {
+            if let Err(e) = session(stream, exec) {
+                eprintln!("[helper] 会话结束：{e}");
             }
-            Err(_) => {}
+            restore_sleep(exec, backoff);
         }
-        std::thread::sleep(Duration::from_secs(2)); // 退避重连
+        backoff();
     }
 }
 
@@ -91,54 +82,55 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
 
-    struct MockExec { calls: Mutex<Vec<bool>> }
-    impl SleepExec for MockExec {
-        fn set(&self, disabled: bool) -> Result<bool, String> {
-            self.calls.lock().unwrap().push(disabled);
-            Ok(disabled)
+    struct Mock {
+        readbacks: RefCell<VecDeque<Option<bool>>>,
+        writes: RefCell<Vec<bool>>,
+    }
+    impl Mock {
+        fn new(samples: impl IntoIterator<Item=Option<bool>>) -> Self {
+            Self { readbacks: RefCell::new(samples.into_iter().collect()), writes: RefCell::new(vec![]) }
+        }
+    }
+    impl SleepExec for Mock {
+        fn set(&self, disabled: bool) -> Result<(), String> {
+            self.writes.borrow_mut().push(disabled);
+            Ok(())
         }
         fn current(&self) -> Option<bool> {
-            self.calls.lock().unwrap().last().copied()
+            self.readbacks.borrow_mut().pop_front().expect("readback fixture")
         }
     }
-
     #[test]
-    fn session_acks_setsleep_and_reverts_on_eof() {
-        let d = std::env::temp_dir().join(format!("ember-helper-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let sock = d.join("h.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let exec = MockExec { calls: Mutex::new(vec![]) };
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap(); // Hello
-            assert!(matches!(codec::decode_line::<HelperMsg>(&line).unwrap(), HelperMsg::Hello { .. }));
-            let mut w = stream.try_clone().unwrap();
-            w.write_all(codec::encode_line(&HelperMsg::SetSleep { disabled: true }).as_bytes()).unwrap();
-            w.flush().unwrap();
-            let mut ack = String::new();
-            reader.read_line(&mut ack).unwrap();
-            assert_eq!(codec::decode_line::<HelperMsg>(&ack).unwrap(), HelperMsg::Ack { actual: true, error: None });
-            drop(w);
-            drop(stream); // EOF
-        });
-        let client = UnixStream::connect(&sock).unwrap();
-        let res = session(client, &exec);
-        assert!(res.is_err(), "daemon EOF 应结束会话");
-        server.join().unwrap();
-        assert_eq!(*exec.calls.lock().unwrap(), vec![true], "session 内执行了 SetSleep(true)");
-        std::fs::remove_dir_all(&d).unwrap();
+    fn reads_exact_system_wide_setting() {
+        assert_eq!(sleep_disabled("System-wide power settings:\n SleepDisabled\t1\n"), Some(true));
+        assert_eq!(sleep_disabled(" disablesleep  0\n"), Some(false));
+        for unknown in ["", " other 0", " SleepDisabled true", " SleepDisabledOther 1"] {
+            assert_eq!(sleep_disabled(unknown), None);
+        }
     }
-
     #[test]
-    fn startup_sets_zero_first() {
-        // 真测试：调用 startup()，断言第一个命令是 disablesleep 0（重启粘性防护回归锁）。
-        let exec = MockExec { calls: Mutex::new(vec![]) };
-        startup(&exec);
-        assert_eq!(*exec.calls.lock().unwrap(), vec![false], "启动必须先置 0");
+    fn successful_write_alone_does_not_ack_applied() {
+        let exec = Mock::new([None, Some(false)]);
+        assert!(matches!(apply(&exec, true), HelperMsg::Ack { actual: None, error: Some(_) }));
+        assert!(matches!(apply(&exec, true), HelperMsg::Ack { actual: Some(false), error: Some(_) }));
+    }
+    #[test]
+    fn eof_restoration_retries_until_readback_clears() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut lines = BufReader::new(daemon.try_clone().unwrap()).lines();
+            assert!(matches!(codec::decode_line::<HelperMsg>(&lines.next().unwrap().unwrap()), Ok(HelperMsg::Hello { .. })));
+            daemon.write_all(codec::encode_line(&HelperMsg::SetSleep { disabled: true }).as_bytes()).unwrap();
+            assert_eq!(codec::decode_line::<HelperMsg>(&lines.next().unwrap().unwrap()).unwrap(), HelperMsg::Ack { actual: Some(true), error: None });
+        });
+        let exec = Mock::new([Some(false), Some(true), None, Some(true), Some(false)]);
+        restore_sleep(&exec, || {});
+        session(client, &exec).unwrap();
+        restore_sleep(&exec, || {});
+        peer.join().unwrap();
+        assert_eq!(*exec.writes.borrow(), [false, true, false, false, false]);
     }
 }

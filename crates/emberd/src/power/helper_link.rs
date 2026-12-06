@@ -1,56 +1,180 @@
-//! helper 链路：daemon 经共享 writer 向 root helper 发 SetSleep（非阻塞）。
-//! 代际守卫：旧连接 EOF 不得清掉新连接的 writer（重连竞态）。
-use crate::error::{Error, Result};
-use ember_proto::{codec, HelperMsg};
+//! One outstanding command per authenticated helper connection. Closing a
+//! timed-out session makes the helper restore sleep and discards delayed ACKs.
+use ember_proto::{codec, HelperMsg, HelperStatus};
 use std::io::Write;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// (generation, stream)：generation 单调递增，EOF 时仅当匹配才清除。
-pub type SharedHelperWriter = Arc<Mutex<Option<(u64, UnixStream)>>>;
+const ACK_TIMEOUT: Duration = Duration::from_secs(4);
+const RETRY_DELAY: Duration = Duration::from_secs(2);
 
-pub fn new_shared_writer() -> SharedHelperWriter { Arc::new(Mutex::new(None)) }
+#[derive(Default)]
+pub struct HelperLink {
+    generation: u64,
+    writer: Option<UnixStream>,
+    pub status: HelperStatus,
+    applied: Option<bool>,
+    pending: Option<(bool, Instant)>,
+    retry: Option<(bool, Instant)>,
+}
 
-pub fn send_setsleep(writer: &SharedHelperWriter, disabled: bool) -> Result<bool> {
-    let mut guard = writer.lock().unwrap();
-    match guard.as_mut() {
-        Some((_, s)) => {
-            let line = codec::encode_line(&HelperMsg::SetSleep { disabled });
-            s.write_all(line.as_bytes()).map_err(|e| Error::Helper(format!("写 SetSleep 失败：{e}")))?;
-            s.flush().map_err(|e| Error::Helper(format!("flush 失败：{e}")))?;
-            Ok(true)
+impl HelperLink {
+    pub fn connect(&mut self, generation: u64, version: String, writer: UnixStream) {
+        if generation <= self.generation {
+            let _ = writer.shutdown(Shutdown::Both);
+            return;
         }
-        None => Ok(false),
+        self.disconnect(None);
+        self.generation = generation;
+        self.writer = Some(writer);
+        self.status = HelperStatus { connected: true, version: Some(version), ..Default::default() };
+    }
+
+    fn disconnect(&mut self, error: Option<String>) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.shutdown(Shutdown::Both);
+        }
+        self.applied = None;
+        self.pending = None;
+        self.retry = None;
+        self.status = HelperStatus { last_error: error, ..Default::default() };
+    }
+
+    pub fn eof(&mut self, generation: u64) {
+        if self.generation == generation && self.status.connected {
+            self.disconnect(Some("连接已断开".into()));
+        }
+    }
+
+    pub fn ack(&mut self, generation: u64, actual: Option<bool>, error: Option<String>, now: Instant) {
+        if generation != self.generation { return; }
+        let Some((requested, deadline)) = self.pending.take() else { return };
+        if now >= deadline {
+            self.disconnect(Some("等待 helper 确认超时".into()));
+            return;
+        }
+        self.status.actual = actual;
+        let error = error.or_else(|| (actual != Some(requested)).then(|| format!("SleepDisabled 读回值 {actual:?}，期望 {requested}")));
+        self.status.last_error = error;
+        if self.status.last_error.is_some() {
+            self.applied = None;
+            self.retry = Some((requested, now + RETRY_DELAY));
+        } else {
+            self.applied = Some(requested);
+            self.retry = None;
+        }
+    }
+
+    /// Catch changes made outside the helper between acknowledged transitions.
+    pub fn observe(&mut self, actual: Option<bool>) {
+        if !self.status.connected || self.pending.is_some() { return; }
+        self.status.actual = actual;
+        if self.applied.is_some() && self.applied != actual {
+            self.applied = None;
+            self.status.last_error = Some("SleepDisabled 与上次确认值不一致或无法读取".into());
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending.or(self.retry).map(|(_, at)| at)
+    }
+
+    pub fn sync(&mut self, desired: bool, now: Instant) {
+        if !self.status.connected { return; }
+        if let Some((requested, deadline)) = self.pending {
+            if requested != desired || now >= deadline {
+                self.disconnect(Some(if requested != desired { "目标已改变，重新连接" } else { "等待 helper 确认超时" }.into()));
+            }
+            return;
+        }
+        if self.applied == Some(desired) || self.retry.is_some_and(|(last, at)| last == desired && now < at) { return; }
+        self.retry = None;
+        let writer = self.writer.as_mut().expect("connected helper");
+        let line = codec::encode_line(&HelperMsg::SetSleep { disabled: desired });
+        match writer.write_all(line.as_bytes()) {
+            Ok(()) => {
+                self.pending = Some((desired, now + ACK_TIMEOUT));
+                self.applied = None;
+                self.status.actual = None;
+            }
+            Err(e) => self.disconnect(Some(format!("写入 helper 失败：{e}"))),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ember_proto::{codec, HelperMsg};
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
-
     #[test]
-    fn send_setsleep_roundtrip_and_none() {
-        let w = new_shared_writer();
-        // 未连接 → false
-        assert!(!send_setsleep(&w, true).unwrap());
-        let d = std::env::temp_dir().join(format!("ember-hl-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let sock = d.join("hl.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            codec::decode_line::<HelperMsg>(&line).unwrap()
-        });
-        let client = UnixStream::connect(&sock).unwrap();
-        *w.lock().unwrap() = Some((1, client));
-        assert!(send_setsleep(&w, true).unwrap());
-        assert_eq!(server.join().unwrap(), HelperMsg::SetSleep { disabled: true });
-        std::fs::remove_dir_all(&d).unwrap();
+    fn failed_or_wrong_ack_retries_with_backoff_and_stale_ack_is_ignored() {
+        let mut link = HelperLink::default();
+        let (writer, peer) = UnixStream::pair().unwrap();
+        let mut lines = BufReader::new(peer).lines();
+        link.connect(2, "2".into(), writer);
+        let start = Instant::now();
+        link.sync(true, start);
+        assert_eq!(codec::decode_line::<HelperMsg>(&lines.next().unwrap().unwrap()).unwrap(), HelperMsg::SetSleep { disabled: true });
+        link.ack(1, Some(true), None, start);
+        link.eof(1);
+        assert!(link.status.connected && link.status.actual.is_none());
+        link.ack(2, Some(false), None, start);
+        assert!(link.status.last_error.is_some());
+        link.sync(true, start);
+        assert!(link.pending.is_none());
+        link.sync(true, start + RETRY_DELAY);
+        assert!(link.pending.is_some());
+        link.ack(2, Some(true), Some("write failed".into()), start + RETRY_DELAY);
+        assert!(link.applied.is_none());
+        link.sync(true, start + RETRY_DELAY * 2);
+        link.ack(2, Some(true), None, start + RETRY_DELAY * 2);
+        assert_eq!(link.applied, Some(true));
+        assert!(link.status.last_error.is_none());
+        link.observe(Some(false));
+        assert!(link.applied.is_none());
+    }
+    #[test]
+    fn delayed_ack_after_deadline_cannot_claim_success() {
+        let mut link = HelperLink::default();
+        let (writer, _peer) = UnixStream::pair().unwrap();
+        link.connect(1, "1".into(), writer);
+        let t = Instant::now();
+        link.sync(true, t);
+        link.ack(1, Some(true), None, t + ACK_TIMEOUT);
+        assert!(!link.status.connected && link.status.actual.is_none());
+    }
+    #[test]
+    fn clearing_a_previous_system_hold_requires_a_verified_false_ack() {
+        let mut link = HelperLink::default();
+        let (writer, peer) = UnixStream::pair().unwrap();
+        let mut lines = BufReader::new(peer).lines();
+        link.connect(1, "1".into(), writer);
+        let t = Instant::now();
+        link.observe(Some(true));
+        link.sync(false, t);
+        assert_eq!(codec::decode_line::<HelperMsg>(&lines.next().unwrap().unwrap()).unwrap(), HelperMsg::SetSleep { disabled: false });
+        link.ack(1, Some(true), None, t);
+        assert_eq!(link.applied, None);
+        link.sync(false, t + RETRY_DELAY);
+        assert_eq!(codec::decode_line::<HelperMsg>(&lines.next().unwrap().unwrap()).unwrap(), HelperMsg::SetSleep { disabled: false });
+        link.ack(1, Some(false), None, t + RETRY_DELAY);
+        assert_eq!(link.applied, Some(false));
+        assert_eq!(link.status.actual, Some(false));
+    }
+    #[test]
+    fn timeout_invalidates_session_and_late_ack_cannot_confirm_reconnect() {
+        let mut link = HelperLink::default();
+        let (writer, _peer) = UnixStream::pair().unwrap();
+        link.connect(1, "1".into(), writer);
+        let start = Instant::now();
+        link.sync(false, start);
+        link.sync(false, start + ACK_TIMEOUT);
+        assert!(!link.status.connected && link.status.version.is_none());
+        let (writer, _new_peer) = UnixStream::pair().unwrap();
+        link.connect(2, "2".into(), writer);
+        link.sync(false, start + ACK_TIMEOUT);
+        link.ack(1, Some(false), None, start + ACK_TIMEOUT);
+        assert!(link.status.actual.is_none() && link.pending.is_some());
     }
 }

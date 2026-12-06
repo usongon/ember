@@ -5,6 +5,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("{message}");
+    std::process::exit(1)
+}
+
 fn rpc(req: &Request) -> Option<Response> {
     let mut stream = UnixStream::connect(paths::socket_path()).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -39,18 +44,33 @@ fn build_acquire_record(
     LeaseRecord { id, tool, task, created_at: created, updated_at: now, ttl_seconds: ttl, max_lifetime_seconds: max, state: LeaseState::Active }
 }
 
-fn cmd_status(json: bool) {
+fn cmd_status(args: &[String]) {
+    if args.iter().any(|arg| arg != "--json" && arg != "--live") {
+        fail("用法：ember status [--live] [--json]");
+    }
+    let json = args.iter().any(|arg| arg == "--json");
     if let Some(Response::State(s)) = rpc(&Request::Status) {
         if json {
             println!("{}", serde_json::to_string(&s).unwrap());
         } else {
-            println!("状态: {:?}  hold={}  电量: {}% ({})", s.status, s.hold, s.battery.percent,
-                if s.battery.charging { "充电/AC" } else { "电池" });
+            let level = match (s.battery.present, s.battery.percent) {
+                (Some(false), _) => "无电池".into(),
+                (_, Some(n)) => format!("{n}%"),
+                _ => "未知".into(),
+            };
+            let source = match s.battery.charging {
+                Some(true) => "外接电源", Some(false) => "电池供电", None => "供电方式未知",
+            };
+            println!("状态: {:?}  hold={}  电量: {level} ({source}){}", s.status, s.hold,
+                if s.battery.stale { "，当前读数不可用" } else { "" });
             println!("合盖保护: desired={} helper_connected={} actual={:?}", s.desired_disablesleep, s.helper.connected, s.helper.actual);
             for r in &s.reasons { println!("  证据: [{}] {} {}", r.source, r.tool, r.task); }
             for w in &s.warnings { println!("  警告: {w}"); }
         }
         return;
+    }
+    if args.iter().any(|arg| arg == "--live") {
+        fail("无法获取实时状态，请确认 Ember 后台服务正在运行。");
     }
     // daemon 不在：回退读快照（标 stale）
     match std::fs::read_to_string(paths::state_path()) {
@@ -80,7 +100,7 @@ fn cmd_lease(args: &[String]) {
             if !valid_id(&id) { eprintln!("非法 id（不得含 / \\ ..）: {id}"); std::process::exit(1); }
             let tool = get("--tool").unwrap_or_else(|| "unknown".into());
             let task = get("--task").unwrap_or_default();
-            let cfg = emberd::config::load(&paths::config_path()).unwrap_or_default();
+            let cfg = emberd::config::load(&paths::config_path()).unwrap_or_else(|e| fail(e));
             let ttl: u32 = get("--ttl").and_then(|s| s.parse().ok()).unwrap_or(cfg.lease_default_ttl_secs);
             let now = Utc::now();
             // 幂等：同 id 原地续租，保留 created_at
@@ -147,7 +167,7 @@ fn cmd_doctor() {
 }
 
 fn cmd_presets() {
-    let cfg = emberd::config::load(&paths::config_path()).unwrap_or_default();
+    let cfg = emberd::config::load(&paths::config_path()).unwrap_or_else(|e| fail(e));
     println!("内置 agent 预设（默认启用，transcript 新鲜度检测）：");
     for p in emberd::presets::PRESETS {
         let off = cfg.disabled_presets.iter().any(|d| d == p.id);
@@ -159,43 +179,47 @@ fn cmd_presets() {
 
 fn cmd_config(args: &[String]) {
     let path = paths::config_path();
-    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
-    match sub {
-        "get" => {
-            let cfg = emberd::config::load(&path).unwrap_or_default();
+    match args {
+        [sub] if sub == "get" => {
+            let cfg = emberd::config::load(&path).unwrap_or_else(|e| fail(e));
             println!("{}", serde_json::to_string(&cfg).unwrap());
         }
-        "set" => {
-            let json = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).cloned();
-            let Some(json) = json else { eprintln!("用法：ember config set --json '<部分配置>'"); std::process::exit(1); };
-            let cfg = emberd::config::load(&path).unwrap_or_default();
-            let mut base = serde_json::to_value(&cfg).unwrap();
-            let patch: serde_json::Value = match serde_json::from_str(&json) { Ok(v) => v, Err(e) => { eprintln!("JSON 解析失败：{e}"); std::process::exit(1); } };
-            if let (Some(b), Some(p)) = (base.as_object_mut(), patch.as_object()) {
-                for (k, v) in p { b.insert(k.clone(), v.clone()); }
-            }
-            let new: emberd::config::Config = match serde_json::from_value(base) { Ok(c) => c, Err(e) => { eprintln!("配置无效：{e}"); std::process::exit(1); } };
-            match emberd::config::save(&path, &new) {
-                Ok(_) => println!("已保存"),
-                Err(e) => { eprintln!("{e}"); std::process::exit(1); }
-            }
+        [sub, flag, json] if sub == "set" && flag == "--json" => {
+            let patch = serde_json::from_str(json)
+                .unwrap_or_else(|e| fail(format!("设置需要有效的 JSON 对象：{e}")));
+            emberd::config::apply_patch(&path, &patch).unwrap_or_else(|e| fail(e));
+            println!("已保存");
         }
-        _ => eprintln!("用法：ember config get | set --json '<部分配置>'"),
+        _ => fail("用法：ember config get | set --json '<部分配置>'"),
+    }
+}
+
+fn cmd_mode(args: &[String]) {
+    let (req, message) = match args {
+        [cmd] if cmd == "on" => (Request::On, "已切换为手动保持唤醒，持续到切换模式。"),
+        [cmd, flag, duration] if cmd == "on" && flag == "--for" && duration == "1h" =>
+            (Request::OnForHour, "已切换为手动保持唤醒，1 小时后恢复自动。"),
+        [cmd] if cmd == "off" => (Request::Off, "已暂停保持唤醒。运行 ember auto 可恢复自动模式。"),
+        [cmd] if cmd == "auto" => (Request::Auto, "已恢复自动模式。"),
+        _ => fail("用法：ember on [--for 1h] | off | auto"),
+    };
+    match rpc(&req) {
+        Some(Response::Ok) => println!("{message}"),
+        Some(Response::Err { message, .. }) => fail(message),
+        _ => fail("模式切换未获确认，请检查 Ember 后台服务。"),
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
-        Some("status") => cmd_status(args.iter().any(|a| a == "--json")),
-        Some("on") => match rpc(&Request::On) { Some(Response::Ok) => println!("已保持唤醒"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
-        Some("off") => match rpc(&Request::Off) { Some(Response::Ok) => println!("已释放"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
-        Some("auto") => match rpc(&Request::Auto) { Some(Response::Ok) => println!("已切回自动"), _ => { eprintln!("daemon 未运行或失败"); std::process::exit(1); } },
+        Some("status") => cmd_status(&args[1..]),
+        Some("on" | "off" | "auto") => cmd_mode(&args),
         Some("lease") => cmd_lease(&args[1..]),
         Some("presets") => cmd_presets(),
         Some("config") => cmd_config(&args[1..]),
         Some("doctor") => cmd_doctor(),
-        _ => eprintln!("用法：ember status [--json] | on | off | auto | lease <acquire|heartbeat|release|list> | presets | doctor"),
+        _ => fail("用法：ember status [--live] [--json] | on [--for 1h] | off | auto | config get | config set --json '<部分配置>' | lease <acquire|heartbeat|release|list> | presets | doctor"),
     }
 }
 

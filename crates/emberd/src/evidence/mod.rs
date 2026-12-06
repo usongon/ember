@@ -1,6 +1,7 @@
 pub mod file;
 pub mod lease;
 pub mod process;
+mod transcript;
 
 use ember_proto::Reason;
 

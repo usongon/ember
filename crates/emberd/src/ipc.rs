@@ -6,12 +6,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 
 pub enum EngineMsg {
     Request { req: Request, reply: Sender<Response> },
-    HelperHello { version: String },
-    HelperAck { actual: bool, error: Option<String> },
+    HelperHello { generation: u64, version: String, writer: UnixStream },
+    HelperAck { generation: u64, actual: Option<bool>, error: Option<String> },
     HelperEof { generation: u64 },
 }
 
@@ -23,16 +22,24 @@ fn peer_uid(stream: &UnixStream) -> Result<u32> {
     if rc == 0 { Ok(uid) } else { Err(Error::Helper(format!("getpeereid 失败：{}", std::io::Error::last_os_error()))) }
 }
 
-pub fn serve(listener: UnixListener, tx: Sender<EngineMsg>, helper_writer: Arc<Mutex<Option<(u64, UnixStream)>>>) {
-    let genc = Arc::new(std::sync::atomic::AtomicU64::new(0));
+pub fn serve(listener: UnixListener, tx: Sender<EngineMsg>) {
+    let mut generation: u64 = 0;
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    eprintln!("[ipc] accept: {e}");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                continue;
+            }
+        };
         let Ok(uid) = peer_uid(&stream) else { continue };
         let tx = tx.clone();
-        let hw = helper_writer.clone();
         if uid == 0 {
-            let g = genc.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            std::thread::spawn(move || helper_loop(stream, tx, hw, g));
+            generation += 1;
+            std::thread::spawn(move || helper_loop(stream, tx, generation));
         } else {
             // 0700 目录保证非 root 连接者即属主（CLI）。
             std::thread::spawn(move || cli_loop(stream, tx));
@@ -62,31 +69,19 @@ fn write_resp(stream: &UnixStream, resp: &Response) -> std::io::Result<()> {
     s.flush()
 }
 
-fn helper_loop(stream: UnixStream, tx: Sender<EngineMsg>, hw: Arc<Mutex<Option<(u64, UnixStream)>>>, my_gen: u64) {
-    // 注册写端（engine 发 SetSleep 用），带代际号
-    if let Ok(w) = stream.try_clone() {
-        *hw.lock().unwrap() = Some((my_gen, w));
+fn helper_loop(stream: UnixStream, tx: Sender<EngineMsg>, generation: u64) {
+    let Ok(writer) = stream.try_clone() else { return };
+    if writer.set_write_timeout(Some(std::time::Duration::from_secs(1))).is_err() { return; }
+    let mut lines = BufReader::new(stream).lines();
+    let Some(Ok(line)) = lines.next() else { return };
+    let Ok(HelperMsg::Hello { version }) = codec::decode_line(&line) else { return };
+    if tx.send(EngineMsg::HelperHello { generation, version, writer }).is_err() { return; }
+    for line in lines {
+        let Ok(line) = line else { break };
+        let Ok(HelperMsg::Ack { actual, error }) = codec::decode_line(&line) else { continue };
+        if tx.send(EngineMsg::HelperAck { generation, actual, error }).is_err() { break; }
     }
-    let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
-    loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => {
-                // 代际守卫：仅当当前 writer 仍是本连接时才清除（防旧 EOF 清新连接）
-                let mut g = hw.lock().unwrap();
-                if matches!(g.as_ref(), Some((cur, _)) if *cur == my_gen) { *g = None; }
-                drop(g);
-                let _ = tx.send(EngineMsg::HelperEof { generation: my_gen });
-                return;
-            }
-            Ok(_) => {}
-        }
-        match codec::decode_line::<HelperMsg>(&line) {
-            Ok(HelperMsg::Hello { version }) => { let _ = tx.send(EngineMsg::HelperHello { version }); }
-            Ok(HelperMsg::Ack { actual, error }) => { let _ = tx.send(EngineMsg::HelperAck { actual, error }); }
-            _ => {}
-        }
-    }
+    let _ = tx.send(EngineMsg::HelperEof { generation });
 }
 
 #[cfg(test)]
@@ -101,9 +96,8 @@ mod tests {
         let sock = d.join("t.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let hw = crate::power::helper_link::new_shared_writer();
         // serve 线程阻塞在 incoming()，detach（不 join，否则挂起）；测试进程退出即回收。
-        std::thread::spawn(move || serve(listener, tx, hw));
+        std::thread::spawn(move || serve(listener, tx));
         // 模拟引擎应答
         let engine = std::thread::spawn(move || {
             if let Ok(EngineMsg::Request { req, reply }) = rx.recv_timeout(std::time::Duration::from_secs(3)) {

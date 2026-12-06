@@ -26,11 +26,12 @@ mod tests {
     fn snap(status: Status) -> StateSnapshot {
         StateSnapshot {
             tick_at: chrono::Utc.timestamp_opt(1000, 0).unwrap(),
+            daemon_version: "1".into(), idle_protected: Some(false), blocked_reason: None, manual_until: None, battery_threshold: Some(20),
             status, hold: matches!(status, Status::Holding | Status::Grace),
             reasons: vec![], agents: vec![], manual: ManualMode::Auto,
-            battery: BatteryStatus { percent: 80, charging: true, veto: false },
+            battery: BatteryStatus { percent: Some(80), charging: Some(true), present: Some(true), stale: false, veto: false },
             grace_until: None, desired_disablesleep: false,
-            helper: HelperStatus { connected: false, actual: None, last_error: None },
+            helper: HelperStatus::default(),
             warnings: vec![],
         }
     }

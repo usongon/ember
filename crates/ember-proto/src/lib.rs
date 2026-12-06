@@ -1,4 +1,6 @@
 //! ember 共享内核：schema 真源 + lease 文件 IO + NDJSON 编解码。零平台依赖。
+pub mod pmset;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -42,10 +44,32 @@ pub struct Reason { pub source: String, pub tool: String, pub task: String, pub 
 pub enum ManualMode { Auto, On, Off }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct BatteryStatus { pub percent: u8, pub charging: bool, pub veto: bool }
+pub struct BatteryStatus {
+    pub percent: Option<u8>,
+    /// Whether the power source is AC (including a full battery).
+    pub charging: Option<bool>,
+    pub present: Option<bool>,
+    #[serde(default)] pub stale: bool,
+    pub veto: bool,
+}
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HelperStatus { pub connected: bool, pub actual: Option<bool>, pub last_error: Option<String> }
+impl BatteryStatus {
+    pub fn unknown() -> Self {
+        Self { percent: None, charging: None, present: None, stale: true, veto: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedReason { LowBattery, BatteryPolicy, BatteryUnknown, InvalidConfig }
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HelperStatus {
+    pub connected: bool,
+    pub version: Option<String>,
+    pub actual: Option<bool>,
+    pub last_error: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentActivity {
@@ -56,6 +80,11 @@ pub struct AgentActivity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub tick_at: DateTime<Utc>,
+    #[serde(default)] pub daemon_version: String,
+    pub idle_protected: Option<bool>,
+    pub blocked_reason: Option<BlockedReason>,
+    pub battery_threshold: Option<u8>,
+    pub manual_until: Option<DateTime<Utc>>,
     pub status: Status,
     pub hold: bool,
     pub reasons: Vec<Reason>,
@@ -70,7 +99,7 @@ pub struct StateSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Request { Status, On, Off, Auto, Kick, Doctor }
+pub enum Request { Status, On, OnForHour, Off, Auto, Kick, Doctor }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleStatus {
@@ -104,7 +133,23 @@ pub enum Response {
 pub enum HelperMsg {
     Hello { version: String },
     SetSleep { disabled: bool },
-    Ack { actual: bool, error: Option<String> },
+    Ack { actual: Option<bool>, error: Option<String> },
+}
+
+/// Read the system-wide setting printed by `pmset -g`. A missing or malformed
+/// key gives no confirmation that a write took effect.
+pub fn sleep_disabled(output: &str) -> Option<bool> {
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        if matches!(fields.next(), Some("SleepDisabled" | "disablesleep")) {
+            return match (fields.next(), fields.next()) {
+                (Some("0"), None) => Some(false),
+                (Some("1"), None) => Some(true),
+                _ => None,
+            };
+        }
+    }
+    None
 }
 
 pub mod codec {
@@ -237,7 +282,7 @@ mod tests {
 
     #[test]
     fn codec_roundtrip_all_messages() {
-        for req in [Request::Status, Request::On, Request::Off, Request::Auto, Request::Kick, Request::Doctor] {
+        for req in [Request::Status, Request::On, Request::OnForHour, Request::Off, Request::Auto, Request::Kick, Request::Doctor] {
             let line = codec::encode_line(&req);
             assert!(line.ends_with('\n'));
             assert_eq!(codec::decode_line::<Request>(&line).unwrap(), req);
@@ -247,7 +292,7 @@ mod tests {
         for m in [
             HelperMsg::Hello { version: "0.0.1".into() },
             HelperMsg::SetSleep { disabled: true },
-            HelperMsg::Ack { actual: false, error: Some("e".into()) },
+            HelperMsg::Ack { actual: Some(false), error: Some("e".into()) },
         ] {
             assert_eq!(codec::decode_line::<HelperMsg>(&codec::encode_line(&m)).unwrap(), m);
         }

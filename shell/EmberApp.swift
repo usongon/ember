@@ -1,362 +1,442 @@
-import SwiftUI
 import AppKit
+import IOKit.ps
+import SwiftUI
 
-// Ember：菜单栏监控 + 图形安装器。
-// 安装：点按钮 → osascript 原生管理员密码框 → root 装 helper/二进制；用户级 LaunchAgent 由 app 直接装。
-// 监控：读 state.json + 调 ember CLI（协议知识只在 Rust）。
-// shortcut: Timer 2s 读小快照而非 FSEvents, 读取开销可忽略
-
-let helperPath = "/Library/PrivilegedHelperTools/com.usongon.ember.helper"
-let agentLabel = "com.usongon.ember"
-
-func shellQuote(_ s: String) -> String {
-    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-}
-
+@MainActor
 final class Model: ObservableObject {
-    @Published var status = "未安装"
-    @Published var stateWord = "未安装"
-    @Published var stateColor = Color.secondary
-    @Published var battery = "—"
-    @Published var agents: [String] = []
-    @Published var mode = "auto"
-    @Published var menuIcon = "arrow.down.circle"
-    @Published var installed = FileManager.default.fileExists(atPath: helperPath)
-    @Published var busy = false
+    @Published private(set) var service: EmberService.State?
+    @Published private(set) var live: LiveStatus?
+    @Published private(set) var busy = false
+    @Published private(set) var checking = true
     @Published var message = ""
 
+    private var menuOpen = false
+    private var fetching = false
+    private var inspecting = false
+    private var generation = 0
+    private var lastCheck = Date.distantPast
+    private var lastChange: Date?
     private var timer: Timer?
-    private let home = NSHomeDirectory()
-    private var statePath: String { home + "/Library/Application Support/ember/state.json" }
+    private let snapshot = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/ember/state.json")
+    private let hasBattery: Bool? = {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
+        return sources.contains {
+            let details = IOPSGetPowerSourceDescription(info, $0)?.takeUnretainedValue() as? [String: Any]
+            return details?[kIOPSTypeKey] as? String == kIOPSInternalBatteryType
+        }
+    }()
+
+    var portable: Bool { (live?.battery.present ?? hasBattery) != false }
 
     init() {
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.refresh() }
+        Task { await inspectOnLaunch() }
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
     }
 
-    func refresh() {
-        let isInstalled = FileManager.default.fileExists(atPath: helperPath)
-        guard let data = FileManager.default.contents(atPath: statePath),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            DispatchQueue.main.async {
-                self.installed = isInstalled
-                self.stateWord = isInstalled ? "启动中" : "未安装"
-                self.stateColor = .secondary
-                self.agents = []
-                self.menuIcon = isInstalled ? "moon.zzz.fill" : "arrow.down.circle"
-            }
-            return
+    private func inspectOnLaunch() async {
+        let state = await Task.detached { EmberService.inspect() }.value
+        service = state
+        checking = false
+        // Opening a disk image for inspection must not update the installed copy.
+        let applications = FileManager.default.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask])
+        let installedApp = applications.contains {
+            Bundle.main.bundleURL.resolvingSymlinksInPath().path.hasPrefix($0.resolvingSymlinksInPath().path + "/")
         }
-        let st = obj["status"] as? String ?? "idle"
-        let bat = obj["battery"] as? [String: Any]
-        let pct = bat?["percent"] as? Int ?? 0
-        let charging = bat?["charging"] as? Bool ?? true
-        let manual = obj["manual"] as? String ?? "auto"
-        let agentList = (obj["agents"] as? [[String: Any]] ?? []).map { a -> String in
-            let n = a["sessions"] as? Int ?? 1
-            return "\(a["name"] ?? "") · \(n) 个会话"
+        if state == .needsUpdate && installedApp {
+            changeService()
+        } else {
+            refresh(force: true)
         }
-        let (word, color): (String, Color) = {
-            switch st {
-            case "holding": return ("保持唤醒", .orange)
-            case "grace": return ("观察中", .yellow)
-            case "blocked": return ("低电休眠", .red)
-            default: return ("空闲", .secondary)
-            }
-        }()
-        DispatchQueue.main.async {
-            self.installed = isInstalled
-            self.status = st
-            self.stateWord = word
-            self.stateColor = color
-            self.battery = "\(pct)%\(charging ? "" : " 电池")"
-            self.agents = agentList
-            self.mode = manual
-            self.menuIcon = {
-                switch st {
-                case "holding": return "flame.fill"
-                case "grace": return "hourglass"
-                case "blocked": return "exclamationmark.triangle.fill"
-                default: return "moon.zzz.fill"
+    }
+
+    var ready: Bool { service == .current }
+    var statusTitle: String {
+        if busy { return "正在处理…" }
+        switch service {
+        case nil: return "正在检查后台服务"
+        case .absent: return "后台服务未启用"
+        case .needsUpdate: return "后台服务需要更新"
+        case .needsRepair: return "后台服务需要修复"
+        case .current: return live?.headline ?? (checking ? "正在连接后台服务" : "后台服务未连接")
+        }
+    }
+    var icon: String {
+        guard ready, let live else { return service == .absent ? "moon.zzz" : "exclamationmark.circle" }
+        if live.status == "blocked" || (live.hold && live.idle_protected != true) ||
+            (live.desired_disablesleep && (!live.helper.connected || live.helper.actual != true || live.helper.last_error != nil)) {
+            return "exclamationmark.triangle"
+        }
+        return live.status == "grace" ? "flame" : live.hold ? "flame.fill" : "moon.zzz"
+    }
+
+    func showMenu(_ open: Bool) {
+        menuOpen = open
+        if open {
+            live = nil
+            checking = true
+            if service == .needsRepair, !busy, !inspecting {
+                inspecting = true
+                let current = generation
+                Task {
+                    let state = await Task.detached { EmberService.inspect() }.value
+                    inspecting = false
+                    guard current == generation else { return }
+                    service = state
+                    checking = false
+                    refresh(force: true)
                 }
-            }()
+            } else { refresh(force: true) }
         }
     }
 
-    func setMode(_ m: String) {
-        run(m == "auto" ? "auto" : m)
-    }
-
-    func run(_ arg: String) {
-        DispatchQueue.global().async { [self] in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/local/bin/ember")
-            p.arguments = [arg]
-            try? p.run()
-            p.waitUntilExit()
-            DispatchQueue.main.async { self.refresh() }
-        }
-    }
-
-    private func runPrivileged(_ scriptName: String) -> Bool {
-        guard let res = Bundle.main.resourcePath else { return false }
-        let script = res + "/" + scriptName
-        let expr = "do shell script \"/bin/bash " + shellQuote(script) + " " + shellQuote(home) + "\" with administrator privileges"
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", expr]
-        do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 }
-        catch { return false }
-    }
-
-    private func setupUserAgent(load: Bool) {
-        let runtime = home + "/Library/Application Support/ember"
-        try? FileManager.default.createDirectory(atPath: runtime + "/leases", withIntermediateDirectories: true)
-        let agentPath = home + "/Library/LaunchAgents/\(agentLabel).plist"
-        if load {
-            let plist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0"><dict>
-              <key>Label</key><string>\(agentLabel)</string>
-              <key>ProgramArguments</key><array><string>/usr/local/bin/emberd</string></array>
-              <key>RunAtLoad</key><true/>
-              <key>KeepAlive</key><true/>
-              <key>StandardErrorPath</key><string>\(runtime)/emberd.log</string>
-            </dict></plist>
-            """
-            try? plist.write(toFile: agentPath, atomically: true, encoding: .utf8)
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = [load ? "load" : "unload", agentPath]
-        try? p.run(); p.waitUntilExit()
-        if !load { try? FileManager.default.removeItem(atPath: agentPath) }
-    }
-
-    func install() {
-        busy = true; message = "安装中…"
-        DispatchQueue.global().async { [self] in
-            let ok = runPrivileged("install-helper.sh")
-            if ok { setupUserAgent(load: true) }
-            DispatchQueue.main.async {
-                self.busy = false
-                self.message = ok ? "" : "安装失败或已取消"
-                self.refresh()
+    func refresh(force: Bool = false) {
+        guard ready, !busy, !fetching else { return }
+        let modified = try? snapshot.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        guard force || menuOpen || modified != lastChange || Date().timeIntervalSince(lastCheck) >= 30 else { return }
+        lastChange = modified
+        lastCheck = Date()
+        fetching = true
+        let requestGeneration = generation
+        Task {
+            let status = await Task.detached(priority: .utility) { try? EmberCLI.liveStatus() }.value
+            fetching = false
+            guard requestGeneration == generation else { refresh(force: true); return }
+            if let status, let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+               status.daemon_version != version || (status.helper.connected && status.helper.version != version) {
+                live = nil
+                service = .needsUpdate
+                checking = false
+                return
             }
+            live = status
+            checking = false
         }
     }
 
-    func uninstall() {
-        busy = true; message = "卸载中…"
-        DispatchQueue.global().async { [self] in
-            self.setupUserAgent(load: false)
-            let ok = runPrivileged("uninstall-helper.sh")
-            DispatchQueue.main.async {
-                self.busy = false
-                self.message = ok ? "" : "卸载失败或已取消"
-                self.refresh()
-            }
+    func changeService(remove: Bool = false) {
+        guard !busy else { return }
+        busy = true
+        generation += 1
+        live = nil
+        message = remove ? "正在移除后台服务…" : (service == .absent ? "正在启用后台服务…" : "正在更新或修复后台服务…")
+        Task {
+            let (state, result) = await Task.detached { () -> (EmberService.State, String) in
+                let text: String
+                do {
+                    if remove { try EmberService.uninstall() } else { try EmberService.install() }
+                    text = remove ? "后台服务已移除，设置已保留。" : ""
+                } catch EmberService.Failure.cancelled {
+                    text = remove ? "已取消移除。" : "已取消授权，可稍后重试。"
+                } catch {
+                    text = error.localizedDescription
+                }
+                return (EmberService.inspect(), text)
+            }.value
+            service = state
+            message = result
+            busy = false
+            checking = false
+            refresh(force: true)
+        }
+    }
+
+    func setMode(_ args: [String]) {
+        guard ready, !busy else { return }
+        busy = true
+        generation += 1
+        Task {
+            message = await Task.detached {
+                do { _ = try EmberCLI.run(args); return "" }
+                catch { return error.localizedDescription }
+            }.value
+            busy = false
+            refresh(force: true)
         }
     }
 }
 
-/// 分段模式选择：图标+两字，当前生效高亮，hover 有释义。不堆句子。
-struct ModeSegment: View {
-    let value: String
-    let label: String
-    let icon: String
-    let tip: String
-    @ObservedObject var model: Model
-    var selected: Bool { model.mode == value }
+private struct ModeRow: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
     var body: some View {
-        Button { model.setMode(value) } label: {
-            HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 11))
-                Text(label).font(.system(size: 12, weight: selected ? .semibold : .regular))
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark").font(.body.weight(.semibold))
+                        .foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.accentColor : Color.clear))
-            .foregroundStyle(selected ? Color.white : Color.primary)
+            .padding(.horizontal, 10).frame(minHeight: 28)
+            .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(hovering ? 0.08 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(tip)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
-@main
-struct EmberApp: App {
-    @StateObject private var model = Model()
-    @Environment(\.openWindow) private var openWindow
-    var body: some Scene {
-        MenuBarExtra {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Ember").font(.headline)
-                    Spacer()
-                    Circle().fill(model.stateColor).frame(width: 7, height: 7)
-                    Text(model.stateWord).font(.subheadline).foregroundStyle(.secondary)
-                }
-                if model.installed {
-                    ForEach(model.agents, id: \.self) { a in
-                        Label(a, systemImage: "flame.fill").font(.caption).foregroundStyle(.orange)
-                    }
-                    Label(model.battery, systemImage: "battery.100").font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 2) {
-                        ModeSegment(value: "auto", label: "自动", icon: "wand.and.stars", tip: "跟随 agent 自动判断", model: model)
-                        ModeSegment(value: "on", label: "保持", icon: "flame.fill", tip: "强制保持唤醒", model: model)
-                        ModeSegment(value: "off", label: "释放", icon: "moon.zzz.fill", tip: "强制允许休眠", model: model)
-                    }
-                    .padding(2)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.12)))
+struct MenuPanel: View {
+    @ObservedObject var model: Model
+    let openSettings: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: model.icon)
+                    .foregroundStyle(model.live?.hold == true ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                Text(model.statusTitle).font(.headline)
+                Spacer(minLength: 4)
+                Menu {
+                    Button("设置…", action: openSettings)
                     Divider()
-                    HStack {
-                        Button("设置…") { openWindow(id: "settings") }.font(.caption)
-                        Spacer()
-                        Button("卸载") { model.uninstall() }.font(.caption).foregroundStyle(.secondary)
-                        Button("退出") { NSApplication.shared.terminate(nil) }.font(.caption).foregroundStyle(.secondary)
-                    }
-                } else {
-                    Button(action: { model.install() }) {
-                        Text(model.busy ? "安装中…" : "安装 Ember")
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.busy)
+                    Button("退出菜单栏") { NSApp.terminate(nil) }
+                        .help("后台服务将继续运行").disabled(model.busy)
+                } label: {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 16))
                 }
-                if !model.message.isEmpty { Text(model.message).font(.caption).foregroundStyle(.red) }
-            }.padding(12).frame(width: 260)
-        } label: {
-            Image(systemName: model.menuIcon)
-        }
-        .menuBarExtraStyle(.window)
-
-        Window("Ember 设置", id: "settings") {
-            SettingsView()
-        }
-        .windowResizability(.contentSize)
-    }
-}
-
-// MARK: - 中文设置窗口（读写经 ember config CLI，TOML 处理留在 Rust）
-
-struct PresetItem: Identifiable {
-    let id: String
-    let label: String
-}
-let presetList: [PresetItem] = [
-    PresetItem(id: "claude", label: "Claude Code"), PresetItem(id: "codex", label: "Codex"),
-    PresetItem(id: "qoder", label: "Qoder"), PresetItem(id: "qwenwork", label: "千问办公"),
-    PresetItem(id: "antigravity", label: "Antigravity"), PresetItem(id: "workbuddy", label: "WorkBuddy"),
-]
-
-final class SettingsModel: ObservableObject {
-    @Published var grace = 60
-    @Published var threshold = 20
-    @Published var notify = true
-    @Published var disabled: Set<String> = []
-    @Published var message = ""
-
-    private func cli(_ args: [String]) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/local/bin/ember")
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        do { try p.run(); p.waitUntilExit() } catch { return nil }
-        guard p.terminationStatus == 0 else { return nil }
-        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
-    }
-
-    func load() {
-        guard let out = cli(["config", "get"]),
-              let obj = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any] else { return }
-        grace = obj["grace_secs"] as? Int ?? 60
-        threshold = obj["battery_threshold"] as? Int ?? 20
-        notify = obj["notify"] as? Bool ?? true
-        disabled = Set(obj["disabled_presets"] as? [String] ?? [])
-    }
-
-    func save() {
-        // 自由输入 clamp 到合法范围，避免后端拒绝造成困惑
-        grace = min(max(grace, 0), 600)
-        threshold = min(max(threshold, 5), 60)
-        let patch: [String: Any] = [
-            "grace_secs": grace,
-            "battery_threshold": threshold, "notify": notify,
-            "disabled_presets": Array(disabled),
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: patch),
-              let json = String(data: data, encoding: .utf8) else { return }
-        message = cli(["config", "set", "--json", json]) != nil ? "已保存" : "保存失败"
-    }
-}
-
-/// info 提示：hover 立即弹出（<1s），点击亦可开关；不用系统 tooltip 的长延迟。
-struct InfoTip: View {
-    let text: String
-    @State private var show = false
-    var body: some View {
-        Image(systemName: "info.circle")
-            .foregroundStyle(.secondary)
-            .onHover { h in show = h }
-            .onTapGesture { show.toggle() }
-            .popover(isPresented: $show, arrowEdge: .bottom) {
-                Text(text).font(.caption).padding(8).frame(maxWidth: 220)
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("更多操作").help("更多操作")
             }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            if let live = model.live, model.ready {
+                VStack(alignment: .leading, spacing: 3) {
+                    if live.status == "grace", live.hold, live.idle_protected == true {
+                        Text("暂时保持唤醒，稍后由 macOS 管理休眠。")
+                    }
+                    ForEach(live.agents, id: \.name) { agent in
+                        Text("\(agent.name) · \(agent.sessions) 个会话")
+                    }
+                    if let lid = live.lidDescription { Text(lid) }
+                    if let battery = live.batteryDescription { Text(battery) }
+                    if let until = LiveStatus.date(live.manual_until) {
+                        Text("\(until.formatted(date: .omitted, time: .shortened)) 恢复自动模式")
+                    }
+                }
+                .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10)
+                modeList(live)
+                if !live.helper.connected || live.helper.last_error != nil {
+                    serviceButton("修复后台服务…")
+                }
+            } else if model.ready && model.checking {
+                modeList(nil)
+            } else if let state = model.service, !model.busy, state != .current || !model.checking {
+                serviceButton(state == .absent ? "启用后台服务…" : state == .needsUpdate ? "更新后台服务…" : "修复后台服务…")
+            }
+            if !model.message.isEmpty {
+                Text(model.message).font(.caption).textSelection(.enabled).padding(10)
+            }
+        }
+        .padding(7).frame(width: 260)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func modeList(_ live: LiveStatus?) -> some View {
+        VStack(spacing: 0) {
+            Divider().padding(.horizontal, 8).padding(.vertical, 5)
+            ModeRow(title: "自动", selected: live?.manual == "auto") { model.setMode(["auto"]) }
+            ModeRow(title: "保持唤醒 1 小时", selected: live?.manual == "on" && live?.manual_until != nil) {
+                model.setMode(["on", "--for", "1h"])
+            }
+            ModeRow(title: "持续保持唤醒", selected: live?.manual == "on" && live?.manual_until == nil) {
+                model.setMode(["on"])
+            }
+            ModeRow(title: "允许休眠", selected: live?.manual == "off") { model.setMode(["off"]) }
+        }
+        .disabled(model.busy || live == nil)
+    }
+
+    private func serviceButton(_ title: String) -> some View {
+        Button(title) { model.changeService() }
+            .disabled(model.busy).padding(.horizontal, 10).padding(.vertical, 6)
     }
 }
 
-/// 设置行：左标签+info，右数值可直接输入。
-struct NumRow: View {
-    let label: String
-    let tip: String
-    let unit: String
-    @Binding var value: Int
-    var body: some View {
-        HStack(spacing: 6) {
-            Text(label)
-            InfoTip(text: tip)
-            Spacer()
-            TextField("", value: $value, format: .number)
-                .frame(width: 64)
-                .multilineTextAlignment(.trailing)
-                .textFieldStyle(.roundedBorder)
-            Text(unit).foregroundStyle(.secondary)
+@MainActor
+final class SettingsModel: ObservableObject {
+    @Published var draft = PreferencesDraft()
+    @Published private(set) var saved: Preferences?
+    @Published private(set) var busy = false
+    @Published private(set) var message = ""
+    var dirty: Bool { saved.map { PreferencesDraft($0) != draft } ?? false }
+
+    func load() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let settings = try await Task.detached { try EmberCLI.preferences() }.value
+            saved = settings
+            draft = PreferencesDraft(settings)
+            message = ""
+        } catch {
+            saved = nil
+            message = "无法读取设置。\(error.localizedDescription)"
         }
     }
+
+    func save() async {
+        guard let saved, !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let changes = try draft.changes(from: saved)
+            guard !changes.isEmpty else { return }
+            let json = try JSONSerialization.data(withJSONObject: changes)
+            let args = ["config", "set", "--json", String(decoding: json, as: UTF8.self)]
+            let updated = try await Task.detached {
+                _ = try EmberCLI.run(args)
+                return try EmberCLI.preferences()
+            }.value
+            self.saved = updated
+            draft = PreferencesDraft(updated)
+            message = "设置已保存。"
+        } catch { message = error.localizedDescription }
+    }
+}
+private struct SettingsWindowFocus: NSViewControllerRepresentable {
+    final class Controller: NSViewController {
+        override func loadView() { view = NSView() }
+
+        override func viewDidAppear() {
+            super.viewDidAppear()
+            // SwiftUI 会在设置窗口显示时自动编辑首个数值，再次打开时也会恢复编辑。
+            guard let window = view.window,
+                  let editor = window.firstResponder as? NSTextView, editor.isFieldEditor else { return }
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    func makeNSViewController(context: Context) -> Controller { Controller() }
+    func updateNSViewController(_ controller: Controller, context: Context) {}
 }
 
 struct SettingsView: View {
-    @StateObject private var s = SettingsModel()
-    var body: some View {
-        Form {
-            Section("休眠") {
-                NumRow(label: "结束后等待", tip: "agent 停止后再等多久才休眠", unit: "秒", value: $s.grace)
+    @ObservedObject var model: Model
+    @StateObject private var settings = SettingsModel()
+    @State private var toolsExpanded = false
+    @State private var confirmRemoval = false
+
+    private let tools = [
+        ("claude", "Claude Code"), ("codex", "Codex"), ("qoder", "Qoder"),
+        ("qwenwork", "千问办公"), ("antigravity", "Antigravity（实验性）"), ("workbuddy", "WorkBuddy CLI")
+    ]
+    private func numberRow(_ title: String, value: Binding<String>, unit: String) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+            Spacer()
+            TextField(title, text: value).labelsHidden().multilineTextAlignment(.trailing)
+                .textFieldStyle(.roundedBorder).frame(width: 68)
+            Text(unit).foregroundStyle(.secondary).frame(minWidth: 14, alignment: .leading)
+        }
+    }
+
+    private func switchRow(_ title: String, value: Binding<Bool>) -> some View {
+        Toggle(isOn: value) { Text(title).frame(maxWidth: .infinity, alignment: .leading) }
+            .toggleStyle(.switch).controlSize(.small)
+    }
+
+    private var toolsList: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button { toolsExpanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Text("自动识别的工具")
+                    Spacer()
+                    Text("已启用 \(tools.filter { !settings.draft.disabled.contains($0.0) }.count) 个")
+                        .foregroundStyle(.secondary)
+                    Image(systemName: toolsExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
+                }
+                .frame(minHeight: 24).contentShape(Rectangle())
             }
-            Section("电池") {
-                NumRow(label: "低电阈值", tip: "电量低于此值且未充电时，放手让 Mac 休眠", unit: "%", value: $s.threshold)
-                Toggle("低电时通知", isOn: $s.notify)
-            }
-            Section("自动识别") {
-                ForEach(presetList) { p in
-                    Toggle(p.label, isOn: Binding(
-                        get: { !s.disabled.contains(p.id) },
-                        set: { on in if on { s.disabled.remove(p.id) } else { s.disabled.insert(p.id) } }
-                    ))
+            .buttonStyle(.plain)
+            .accessibilityValue(toolsExpanded ? "已展开" : "已收起")
+            if toolsExpanded {
+                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                          alignment: .leading, spacing: 10) {
+                    ForEach(tools, id: \.0) { id, name in
+                        Toggle(name, isOn: Binding(
+                            get: { !settings.draft.disabled.contains(id) },
+                            set: { enabled in
+                                if enabled { settings.draft.disabled.remove(id) }
+                                else { settings.draft.disabled.insert(id) }
+                            }
+                        )).toggleStyle(.checkbox)
+                    }
                 }
             }
-            HStack {
-                Button("保存") { s.save() }.buttonStyle(.borderedProminent)
-                Text(s.message).font(.caption).foregroundStyle(.secondary)
-            }
         }
-        .formStyle(.grouped)
-        .frame(width: 440, height: 400)
-        .onAppear { s.load() }
+    }
+
+    private var preferences: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if settings.saved != nil {
+                if model.portable {
+                    switchRow("合盖时继续运行", value: $settings.draft.withLidClosed)
+                    switchRow("使用电池时也保持唤醒", value: $settings.draft.onBattery)
+                }
+                numberRow("任务间歇时，继续保持唤醒", value: $settings.draft.grace, unit: "秒")
+                    .help("如果这段时间内任务没有继续，Ember 会结束保护。Mac 何时休眠由系统决定。")
+                if model.portable && settings.draft.onBattery {
+                    Divider()
+                    Text("低电量保护").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    numberRow("电量低于此值时允许休眠", value: $settings.draft.threshold, unit: "%")
+                    switchRow("触发低电量保护时通知我", value: $settings.draft.notify)
+                }
+                Divider()
+                toolsList
+            } else if settings.busy {
+                ProgressView("正在读取设置…").controlSize(.small)
+            } else {
+                Button("重新读取设置") { Task { await settings.load() } }
+            }
+            if !settings.message.isEmpty { Text(settings.message).font(.callout).textSelection(.enabled) }
+            if !model.message.isEmpty { Text(model.message).font(.callout).textSelection(.enabled) }
+        }
+        .font(.body)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20).padding(.vertical, 16)
+        .disabled(settings.busy)
+    }
+
+    var body: some View {
+        let availableHeight = min(520, max(180, (NSScreen.main?.visibleFrame.height ?? 700) - 120))
+        VStack(spacing: 0) {
+            ViewThatFits(in: .vertical) {
+                preferences.fixedSize(horizontal: false, vertical: true)
+                ScrollView { preferences }.frame(height: availableHeight)
+            }
+            .frame(maxHeight: availableHeight)
+            Divider()
+            HStack {
+                if let state = model.service, state != .absent {
+                    Menu("后台服务") {
+                        Button("移除后台服务…", role: .destructive) { confirmRemoval = true }
+                    }
+                    .menuStyle(.borderlessButton).fixedSize().disabled(model.busy)
+                }
+                Spacer()
+                Button("保存设置") { Task { await settings.save() } }
+                    .disabled(!settings.dirty || settings.busy)
+            }.padding(.horizontal, 20).padding(.vertical, 10)
+        }
+        .frame(width: 416)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(SettingsWindowFocus().frame(width: 0, height: 0).accessibilityHidden(true))
+        .task { await settings.load() }
+        .alert("移除后台服务？", isPresented: $confirmRemoval) {
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) { model.changeService(remove: true) }
+        } message: { Text("Ember 将停止保持唤醒。你的设置会保留，之后可以重新启用。") }
     }
 }

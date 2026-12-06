@@ -1,43 +1,52 @@
-# ember
+# Ember
 
-Keep your Mac awake while AI agents work, and let it sleep normally once tasks finish. Closing the lid or unplugging won't interrupt a running task. Mainstream agents are recognized automatically after install — no configuration needed.
+Ember is a Mac menu bar app that keeps your computer awake while tools like Codex or Claude Code are working. You can step away from the keyboard and let a job run. When the work finishes, your usual macOS sleep settings take over.
 
-[中文](README.md) · [Latest release](https://github.com/usongon/ember/releases/latest)
+**[Download Ember 0.0.1.beta](https://github.com/usongon/ember/releases/download/v0.0.1.beta/Ember-0.0.1.beta.dmg)** · Apple silicon, macOS 13 or later · [中文](README.md)
 
-## Features
+![Ember showing one active Codex chat and confirming that the job can continue with the lid closed](assets/screenshots/menu.png)
 
-- **Built-in recognition, zero setup** — supports Claude Code, Codex, Qoder, QwenWork, Antigravity, WorkBuddy and other mainstream agents. Works right after install, no paths to fill in.
-- **Uninterrupted with lid closed or unplugged** — close the lid or pull the power and running tasks keep going. Ideal for overnight jobs.
-- **Sleeps when finished** — restores system sleep once work stops, avoiding idle battery drain.
-- **Low-battery protection** — releases automatically and notifies you below the threshold (default 20%), preventing battery depletion.
-- **Menu bar status** — Ember shows live status, the active agent, and battery level, with manual hold / release.
-- **Extensible** — add custom tools via the config file, or disable individual built-in entries.
+## Get started
 
-## Install
+1. Open the DMG, drag Ember into Applications and launch it from there.
+2. Click Ember in the menu bar and choose **启用后台服务…** (Enable background service). Enter your administrator password when macOS asks permission to install the helper that manages sleep.
+3. Leave Ember on **自动** (Automatic). The next time you start a job, click the icon to see which tools Ember has picked up.
 
-Download `ember-0.0.1-beta.dmg` from [Releases](https://github.com/usongon/ember/releases), open it, and **drag Ember.app into Applications**.
+This beta hasn't been notarized by Apple. If macOS can't verify the developer, check that you downloaded the DMG from this repository before following [Apple’s instructions](https://support.apple.com/en-us/102445).
 
-Open Ember, click **"Install ember…"** in the menu, and enter your admin password once (required for lid-close protection). It installs, auto-starts from then on, and lives in the menu bar. No terminal needed.
+## Which tools does it recognize?
 
-> The package is unsigned. If macOS says "damaged" or "unverified developer" on first open: right-click Ember → Open, then confirm. If that still fails, run `xattr -cr /Applications/Ember.app` once in Terminal.
+Ember supports Claude Code, Codex, Qoder, QwenWork (千问办公) and WorkBuddy CLI. Antigravity support is experimental. You can choose which tools to watch under **自动识别的工具** in Settings.
 
-## Configuration
+Automatic detection uses local activity records. A job that runs for a long time without writing anything can go unnoticed. Choose **保持唤醒 1 小时** to keep your Mac awake for an hour, then return to Automatic. For an overnight job, choose **持续保持唤醒** and switch back when you’re done.
 
-No configuration is required by default. To adjust, edit `~/Library/Application Support/ember/config.toml` — changes apply on save. Idle timeout, low-battery threshold, built-in toggles, and custom tool rules are all there.
+## Running with the lid closed
 
-Common commands:
+On a MacBook, right-click the menu bar icon and choose **设置…** (Settings). Turn on **合盖时继续运行** and save. Once the menu shows **合盖后仍可运行**, you can close the lid.
+
+![MacBook settings for running on battery, keeping jobs going with the lid closed, and choosing a low-battery cutoff](assets/screenshots/settings.png)
+
+If you only want Ember to keep your Mac awake while it’s plugged in, turn off **使用电池时也保持唤醒**. On battery power, Ember lets the Mac sleep when the charge drops below your cutoff (20% by default). This also applies to manual modes.
+
+## Updating and quitting
+
+- To update, right-click the icon, choose **退出菜单栏** and replace Ember in Applications. Open the new copy and authorize the backend update if prompted. Your preferences carry over.
+- To pause protection, choose **允许休眠** (Allow sleep). Quitting the menu bar app leaves the background service running.
+- To remove the background service, open Settings and choose **后台服务 → 移除后台服务…** at the bottom left.
+
+## From the terminal
 
 ```bash
-ember status     # view status
-ember on | off   # manual hold / release
-ember presets    # list built-in agents
-ember doctor     # diagnostics
+ember status --live   # See which tools are active and whether Ember is keeping the Mac awake
+ember on --for 1h     # Stay awake for one hour
+ember auto            # Return to Automatic
+ember doctor          # Check the background service and power settings
 ```
 
-Build from source: `git clone`, then `./scripts/install.sh` (requires Rust and Xcode command line tools).
+Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build your own DMG, install Rust and the Xcode Command Line Tools and run `./scripts/build-dmg.sh`. The image is written to `dist/`.
 
 ## License
 
-[FSL-1.1-ALv2](LICENSE) — free for personal use, internal commercial use, education and research; competing products or services require a license. Each version converts to Apache 2.0 two years after release.
+Personal and internal business use are permitted. See the [FSL-1.1-ALv2 license](LICENSE) for redistribution and other uses. Each version becomes available under Apache 2.0 two years after publication.
 
 Crafted by usong
