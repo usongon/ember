@@ -15,15 +15,11 @@ Keep your Mac awake while AI agents work, and let it sleep normally once tasks f
 
 ## Install
 
-Download `ember-0.0.1-beta.dmg` from [Releases](https://github.com/usongon/ember/releases), open it, and run:
+Download `ember-0.0.1-beta.dmg` from [Releases](https://github.com/usongon/ember/releases), open it, and **drag EmberBar.app into Applications**.
 
-```bash
-cd /Volumes/ember*/ && sudo ./install.sh
-```
+Open EmberBar, click **"Install ember…"** in the menu, and enter your admin password once (required for lid-close protection). It installs, auto-starts from then on, and lives in the menu bar. No terminal needed.
 
-Enter your admin password once (required for lid-close protection); it auto-starts from then on. For the menu bar icon, drag EmberBar.app into Applications.
-
-> The package is unsigned. If macOS reports "damaged" on first open, run `xattr -cr /Applications/EmberBar.app` once.
+> The package is unsigned. If macOS says "damaged" or "unverified developer" on first open: right-click EmberBar → Open, then confirm. If that still fails, run `xattr -cr /Applications/EmberBar.app` once in Terminal.
 
 ## Configuration
 

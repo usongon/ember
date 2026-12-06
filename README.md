@@ -15,15 +15,11 @@
 
 ## 安装
 
-从 [Releases](https://github.com/usongon/ember/releases) 下载 `ember-0.0.1-beta.dmg`，打开后在终端执行：
+从 [Releases](https://github.com/usongon/ember/releases) 下载 `ember-0.0.1-beta.dmg`，打开，把 **EmberBar.app 拖进「应用程序」**。
 
-```bash
-cd /Volumes/ember*/ && sudo ./install.sh
-```
+打开 EmberBar，点菜单里的 **「安装 ember…」**，输入一次管理员密码（合盖保护所需），即装好并开机自启，菜单栏常驻。全程无需终端。
 
-输入一次管理员密码（合盖保护所需），此后开机自启。如需菜单栏图标，将 EmberBar.app 拖入「应用程序」。
-
-> 安装包未签名，首次打开若提示「已损坏」，执行一次 `xattr -cr /Applications/EmberBar.app` 即可。
+> 安装包未签名。首次打开若提示「已损坏」或「无法验证开发者」：右键点 EmberBar →「打开」，再确认一次。仍不行则在终端执行一次 `xattr -cr /Applications/EmberBar.app`。
 
 ## 配置
 
