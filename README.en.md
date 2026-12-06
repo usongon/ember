@@ -12,7 +12,7 @@ Ember is a Mac menu bar app that keeps your computer awake while tools like Code
 2. Click Ember in the menu bar and choose **启用后台服务…** (Enable background service). Enter your administrator password when macOS asks permission to install the helper that manages sleep.
 3. Leave Ember on **自动** (Automatic). The next time you start a job, click the icon to see which tools Ember has picked up.
 
-This beta hasn't been notarized by Apple. If macOS can't verify the developer, check that you downloaded the DMG from this repository before following [Apple’s instructions](https://support.apple.com/en-us/102445).
+**Seeing “Ember Not Opened” the first time you launch it?** This beta hasn't been notarized by Apple. If you got the DMG from this project's GitHub releases and trust it, click **Done**. Open **System Settings → Privacy & Security**, scroll down to the entry for Ember and click **Open Anyway**. Confirm when prompted. After that you can open Ember normally. [Apple’s instructions](https://support.apple.com/en-us/102445)
 
 ## Which tools does it recognize?
 
@@ -43,7 +43,7 @@ ember auto            # Return to Automatic
 ember doctor          # Check the background service and power settings
 ```
 
-Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build your own DMG, install Rust and the Xcode Command Line Tools and run `./scripts/build-dmg.sh`. The image is written to `dist/`.
+Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build your own DMG, install Rust and Xcode 26 or later and run `./scripts/build-dmg.sh`. The image is written to `dist/`.
 
 ## License
 

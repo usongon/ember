@@ -1,0 +1,14 @@
+{
+  "fill": { "solid": "srgb:0.14,0.14,0.14,1" },
+  "groups": [{
+    "layers": [{
+      "image-name": "ember-icon.png",
+      "name": "Ember",
+      "glass": false,
+      "position": { "scale": 1.12, "translation-in-points": [0, 0] }
+    }],
+    "shadow": { "kind": "neutral", "opacity": 0 },
+    "translucency": { "enabled": false, "value": 0 }
+  }],
+  "supported-platforms": { "squares": ["macOS"] }
+}

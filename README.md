@@ -12,7 +12,7 @@ Ember 是个 Mac 菜单栏小工具。你让 Codex 或 Claude Code 跑长任务�
 2. 点屏幕右上角的 Ember 图标，选「启用后台服务…」。macOS 会请你输入管理员密码，允许 Ember 安装管理休眠的后台程序。
 3. 保持默认的「自动」模式就好。下次你让 AI 跑任务时，点一下图标，就能看到 Ember 识别到了哪些工具。
 
-这个测试版还没经过 Apple 公证。如果首次打开时提示无法验证开发者，请先确认安装包来自本仓库，再参照 [Apple 的打开方法](https://support.apple.com/zh-cn/102445)。
+**第一次打开时，Mac 弹出「未打开“Ember”」怎么办？** 这个测试版还没经过 Apple 公证。如果安装包来自本项目的 GitHub 发布页，而且你信任它，先点「完成」，再进「系统设置 → 隐私与安全性」，向下滚动，在 Ember 旁点「仍要打开」，按提示确认。以后就能直接打开了。[Apple 的说明](https://support.apple.com/zh-cn/102445)
 
 ## 哪些任务能自动识别？
 
@@ -43,7 +43,7 @@ ember auto            # 切回自动模式
 ember doctor          # 检查后台服务和电源状态
 ```
 
-自定义识别规则放在 `~/Library/Application Support/ember/config.toml`。要自己打包，在装好 Rust 和 Xcode 命令行工具的 Mac 上运行 `./scripts/build-dmg.sh`，生成的 DMG 在 `dist/`。
+自定义识别规则放在 `~/Library/Application Support/ember/config.toml`。要自己打包，在装好 Rust 和 Xcode 26 或更高版本的 Mac 上运行 `./scripts/build-dmg.sh`，生成的 DMG 在 `dist/`。
 
 ## 许可
 

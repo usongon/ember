@@ -37,6 +37,20 @@ let tAttr: [NSAttributedString.Key: Any] = [
 let ts = title.size(withAttributes: tAttr)
 title.draw(at: NSPoint(x: (W - ts.width) / 2, y: 90), withAttributes: tAttr)
 
+let hints = [
+    "这个测试版还没经过 Apple 公证。如果首次打开提示「Apple 无法验证」，请先点「完成」。",
+    "确认来自 github.com/usongon/ember 后，可在「系统设置 → 隐私与安全性」里为 Ember 点「仍要打开」。"
+]
+let hintStyle: [NSAttributedString.Key: Any] = [
+    .font: NSFont.systemFont(ofSize: 12),
+    .foregroundColor: NSColor(calibratedRed: 0.28, green: 0.34, blue: 0.41, alpha: 1)
+]
+for (i, hint) in hints.enumerated() {
+    let line = hint as NSString
+    let width = line.size(withAttributes: hintStyle).width
+    line.draw(at: NSPoint(x: (W - width) / 2, y: 58 - CGFloat(i) * 19), withAttributes: hintStyle)
+}
+
 NSGraphicsContext.restoreGraphicsState()
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "background.png"
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))

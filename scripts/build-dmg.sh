@@ -33,10 +33,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Ember</string>
   <key>CFBundleIdentifier</key><string>com.usongon.ember</string>
   <key>CFBundleExecutable</key><string>Ember</string>
-  <key>CFBundleIconFile</key><string>Ember</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>EmberReleaseName</key><string>$RELEASE</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -48,15 +47,13 @@ cp shell/install-helper.sh shell/uninstall-helper.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/uninstall-helper.sh"
 cp LICENSE "$APP/Contents/Resources/LICENSE"   # 许可随 app 分发，不露在 DMG 窗口
 
-# 应用图标：用户提供的 assets/ember-icon.png → iconset → icns
-ICONSET="$STAGE/Ember.iconset"
-mkdir -p "$ICONSET"
-for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" assets/ember-icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-  d=$((size * 2))
-  sips -z "$d" "$d" assets/ember-icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Ember.icns"
+# Xcode 同时生成新版 macOS 的图标资源和旧系统使用的 ICNS。
+xcrun actool assets/Ember.icon --app-icon Ember --platform macosx --target-device mac \
+  --minimum-deployment-target 13.0 --compile "$APP/Contents/Resources" \
+  --output-partial-info-plist "$STAGE/icon-info.plist" --output-format human-readable-text
+test -s "$APP/Contents/Resources/Assets.car"
+test -s "$APP/Contents/Resources/Ember.icns"
+(cd "$STAGE" && /usr/libexec/PlistBuddy -c 'Merge icon-info.plist' "$APP/Contents/Info.plist")
 
 # Pin the exact bytes authorized for installation. These files are also sealed by the bundle signature.
 {
