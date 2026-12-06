@@ -16,6 +16,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>EmberBar</string>
   <key>CFBundleIdentifier</key><string>com.usongon.emberbar</string>
   <key>CFBundleExecutable</key><string>EmberBar</string>
+  <key>CFBundleIconFile</key><string>EmberBar</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.0.1</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -27,6 +28,16 @@ cp target/release/ember target/release/emberd target/release/ember-helper "$APP/
 cp shell/install-helper.sh shell/uninstall-helper.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/uninstall-helper.sh"
 cp LICENSE "$APP/Contents/Resources/LICENSE"   # 许可随 app 分发，不露在 DMG 窗口
+
+# 应用图标：用户提供的 assets/ember-icon.png → iconset → icns
+ICONSET=dist/EmberBar.iconset
+rm -rf "$ICONSET"; mkdir -p "$ICONSET"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" assets/ember-icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+  d=$((size * 2))
+  sips -z "$d" "$d" assets/ember-icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/EmberBar.icns"
 
 # 引导背景
 swiftc -O scripts/make-dmg-background.swift -o dist/mkbg -framework AppKit
