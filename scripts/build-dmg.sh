@@ -1,22 +1,22 @@
 #!/bin/bash
-# 构建 0.0.1-beta 设计版 DMG：app + Applications 别名 + 引导背景，拖拽安装，无文档 clutter、无终端。
+# 构建 0.0.1-beta 设计版 DMG：Ember.app + Applications 别名 + 引导背景，拖拽安装，无文档 clutter、无终端。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --workspace
 mkdir -p dist
-APP=dist/EmberBar.app
+APP=dist/Ember.app
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
-swiftc -parse-as-library -O shell/EmberBarApp.swift -o "$APP/Contents/MacOS/EmberBar" \
+swiftc -parse-as-library -O shell/EmberApp.swift -o "$APP/Contents/MacOS/Ember" \
   -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>EmberBar</string>
-  <key>CFBundleDisplayName</key><string>EmberBar</string>
-  <key>CFBundleIdentifier</key><string>com.usongon.emberbar</string>
-  <key>CFBundleExecutable</key><string>EmberBar</string>
-  <key>CFBundleIconFile</key><string>EmberBar</string>
+  <key>CFBundleName</key><string>Ember</string>
+  <key>CFBundleDisplayName</key><string>Ember</string>
+  <key>CFBundleIdentifier</key><string>com.usongon.ember</string>
+  <key>CFBundleExecutable</key><string>Ember</string>
+  <key>CFBundleIconFile</key><string>Ember</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.0.1</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -30,14 +30,14 @@ chmod +x "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/un
 cp LICENSE "$APP/Contents/Resources/LICENSE"   # 许可随 app 分发，不露在 DMG 窗口
 
 # 应用图标：用户提供的 assets/ember-icon.png → iconset → icns
-ICONSET=dist/EmberBar.iconset
+ICONSET=dist/Ember.iconset
 rm -rf "$ICONSET"; mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" assets/ember-icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
   d=$((size * 2))
   sips -z "$d" "$d" assets/ember-icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
 done
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/EmberBar.icns"
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Ember.icns"
 
 # 引导背景
 swiftc -O scripts/make-dmg-background.swift -o dist/mkbg -framework AppKit
@@ -66,7 +66,7 @@ tell application "Finder"
     set arrangement of vo to not arranged
     set icon size of vo to 96
     set background picture of vo to file ".background:background.png"
-    set position of item "EmberBar.app" of container window to {160, 210}
+    set position of item "Ember.app" of container window to {160, 210}
     set position of item "Applications" of container window to {500, 210}
     close
   end tell

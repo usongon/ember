@@ -29,7 +29,7 @@ NSColor(calibratedRed: 0.45, green: 0.60, blue: 0.85, alpha: 0.9).setStroke()
 arrow.stroke()
 
 // 文案
-let title = "把 EmberBar 拖到 Applications 安装" as NSString
+let title = "把 Ember 拖到 Applications 安装" as NSString
 let tAttr: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 17, weight: .medium),
     .foregroundColor: NSColor(calibratedRed: 0.30, green: 0.40, blue: 0.55, alpha: 1),

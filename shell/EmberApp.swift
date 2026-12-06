@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// EmberBar：菜单栏监控 + 图形安装器。
+// Ember：菜单栏监控 + 图形安装器。
 // 安装：点按钮 → osascript 原生管理员密码框 → root 装 helper/二进制；用户级 LaunchAgent 由 app 直接装。
 // 监控：读 state.json + 调 ember CLI（协议知识只在 Rust）。
 // shortcut: Timer 2s 读小快照而非 FSEvents, 读取开销可忽略
@@ -140,12 +140,12 @@ final class Model: ObservableObject {
 }
 
 @main
-struct EmberBarApp: App {
+struct EmberApp: App {
     @StateObject private var model = Model()
     var body: some Scene {
         MenuBarExtra {
             VStack(alignment: .leading, spacing: 6) {
-                Text("ember · \(model.status)").font(.headline)
+                Text("Ember · \(model.status)").font(.headline)
                 if model.installed {
                     Text("电量 \(model.battery)")
                     ForEach(model.reasons, id: \.self) { Text($0).font(.caption) }
@@ -162,7 +162,7 @@ struct EmberBarApp: App {
                 }
                 if !model.message.isEmpty { Text(model.message).font(.caption).foregroundStyle(.secondary) }
                 Divider()
-                Button("退出 EmberBar") { NSApplication.shared.terminate(nil) }
+                Button("退出 Ember") { NSApplication.shared.terminate(nil) }
             }.padding(10).frame(width: 300)
         } label: {
             Image(systemName: model.icon)
