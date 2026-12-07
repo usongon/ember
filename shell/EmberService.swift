@@ -9,7 +9,7 @@ enum EmberService {
 
         var errorDescription: String? {
             switch self {
-            case .cancelled: return "已取消管理员授权。"
+            case .cancelled: return L("Administrator authorization was canceled.")
             case .operation(let message): return message
             }
         }
@@ -117,7 +117,7 @@ enum EmberService {
 
         var message: String {
             switch self {
-            case .reconnecting: return "电源助手正在重新连接。"
+            case .reconnecting: return L("The power helper is reconnecting.")
             case .failure(let message): return message
             }
         }
@@ -132,7 +132,7 @@ enum EmberService {
             guard let description = job(label),
                   description.components(separatedBy: .newlines).contains(where: {
                       $0.trimmingCharacters(in: .whitespaces) == "state = running"
-                  }) else { return .failure("launchd 尚未运行 \(label)。") }
+                  }) else { return .failure(L("launchd has not started %@.", label)) }
         }
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
               let build = backendBuild,
@@ -140,16 +140,18 @@ enum EmberService {
               let response = try? run(cli.path, ["status", "--live", "--json"]),
               response.code == 0,
               let status = try? JSONDecoder().decode(LiveStatus.self, from: Data(response.output.utf8))
-        else { return .failure("守护进程未通过实时连接返回状态。") }
+        else { return .failure(L("The daemon did not return a live status update.")) }
         guard status.daemon_version == version, status.daemon_build == build else {
-            return .failure("守护进程仍在运行旧版本。")
+            return .failure(L("The daemon is still running an older version."))
         }
         guard status.helper.connected else { return .reconnecting }
         guard status.helper.version == version, status.helper.build == build else {
-            return .failure("电源助手仍在运行旧版本。")
+            return .failure(L("The power helper is still running an older version."))
         }
-        if let error = status.helper.last_error { return .failure("电源助手报告错误：\(error)") }
-        guard status.helper.actual == status.desired_disablesleep else { return .failure("电源助手尚未确认当前设置。") }
+        if status.helper.last_error != nil {
+            return .failure(L("The power helper reported an error. Run ember doctor for details."))
+        }
+        guard status.helper.actual == status.desired_disablesleep else { return .failure(L("The power helper has not confirmed the current settings.")) }
         return nil
     }
 
@@ -175,17 +177,17 @@ enum EmberService {
     static func install() throws {
         try authorize(script: "install-helper.sh")
         guard diskState() == .current else {
-            throw Failure.operation("后台文件与此版本不一致。请点修复，再检查安装权限。")
+            throw Failure.operation(L("The installed background files do not match this version. Click Repair and check installation permissions."))
         }
         if let problem = waitForServices(seconds: 15) {
-            throw Failure.operation("\(problem.message) 请检查系统设置中的后台项目，然后点修复。")
+            throw Failure.operation(L("%@ Check Background Items in System Settings, then click Repair.", problem.message))
         }
     }
 
     static func uninstall() throws {
         try authorize(script: "uninstall-helper.sh")
         guard diskState() == .absent else {
-            throw Failure.operation("仍有 Ember 后台文件或服务。请重试卸载。")
+            throw Failure.operation(L("Some Ember background files or services are still installed. Try removing them again."))
         }
     }
 
@@ -194,18 +196,18 @@ enum EmberService {
     }
 
     private static func authorize(script: String) throws {
-        guard let resources = Bundle.main.resourceURL else { throw Failure.operation("找不到 Ember 安装资源。") }
+        guard let resources = Bundle.main.resourceURL else { throw Failure.operation(L("Ember’s installation resources could not be found.")) }
         let payloads = ["install-helper.sh", "uninstall-helper.sh", "ember", "emberd", "ember-helper"]
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
               let build = backendBuild else {
-            throw Failure.operation("安装包缺少后台服务版本。请重新复制 Ember.app。")
+            throw Failure.operation(L("The app is missing the background service version. Copy Ember.app again."))
         }
-        var arguments = [resources.path, String(getuid()), script, version, String(build)]
+        var arguments = [resources.path, String(getuid()), script, version, String(build), EmberLocalization.language]
         for name in payloads {
             guard let hash = EmberPayload.sha256[name], hash.count == 64, hash.allSatisfy(\.isHexDigit) else {
-                throw Failure.operation("安装包缺少 \(name) 的校验信息。请重新复制 Ember.app。")
+                throw Failure.operation(L("The app is missing the checksum for %@. Copy Ember.app again.", name))
             }
-            arguments += [hash]
+            arguments += [hash, L("Checksum verification failed for %@. Copy Ember.app again.", name)]
         }
 
         // Read bundle files as the login user, then authenticate the copies inside a private,
@@ -220,16 +222,17 @@ enum EmberService {
         script=$3
         version=$4
         build=$5
-        shift 5
+        export EMBER_UI_LANGUAGE="$6"
+        shift 6
         for name in install-helper.sh uninstall-helper.sh ember emberd ember-helper; do
             case "$name" in *.sh) path="$resources/$name";; *) path="$resources/bin/$name";; esac
             /usr/bin/sudo -n -H -u "#$uid" /bin/cat "$path" > "$stage/$name"
             digest=$(/usr/bin/shasum -a 256 "$stage/$name")
             if [ "${digest%% *}" != "$1" ]; then
-                echo "安装包中的 $name 校验失败。请重新复制 Ember.app。" >&2
+                printf '%s\n' "$2" >&2
                 exit 1
             fi
-            shift
+            shift 2
         done
         /bin/chmod 711 "$stage"
         /bin/chmod 755 "$stage/ember" "$stage/emberd"
@@ -246,6 +249,6 @@ enum EmberService {
         guard result.code != 0 else { return }
         if result.output.contains("(-128)") { throw Failure.cancelled }
         let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        throw Failure.operation(detail.isEmpty ? "后台服务操作失败。请重试。" : detail)
+        throw Failure.operation(detail.isEmpty ? L("The background service operation failed. Please try again.") : detail)
     }
 }

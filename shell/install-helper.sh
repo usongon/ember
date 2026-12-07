@@ -4,6 +4,15 @@ set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
 
+# The GUI passes its selected bundle language through the verified bootstrap.
+installer_message() {
+    if [[ ${EMBER_UI_LANGUAGE:-zh-Hans} == en ]]; then
+        printf '%s\n' "$1"
+    else
+        printf '%s\n' "$2"
+    fi
+}
+
 as_user() { /usr/bin/sudo -n -H -u "#$uid" "$@"; }
 
 configure() {
@@ -11,10 +20,19 @@ configure() {
     uid="${1:?Missing login UID}"
     expected_version="${2:?Missing backend version}"
     expected_build="${3:?Missing backend build}"
-    [[ "$expected_build" =~ ^[1-9][0-9]*$ ]] || { echo "无效的后台构建号" >&2; exit 1; }
-    [[ "$uid" =~ ^[1-9][0-9]*$ ]] || { echo "无效的登录用户" >&2; exit 1; }
+    [[ "$expected_build" =~ ^[1-9][0-9]*$ ]] || {
+        installer_message "Invalid background service build number." "无效的后台构建号" >&2
+        exit 1
+    }
+    [[ "$uid" =~ ^[1-9][0-9]*$ ]] || {
+        installer_message "Invalid login user." "无效的登录用户" >&2
+        exit 1
+    }
     user_home="$(as_user /bin/sh -c 'printf %s "$HOME"')"
-    [[ "$user_home" == /* && "$user_home" != / ]] || { echo "无法确定用户主目录" >&2; exit 1; }
+    [[ "$user_home" == /* && "$user_home" != / ]] || {
+        installer_message "Could not locate the login user’s home directory." "无法确定用户主目录" >&2
+        exit 1
+    }
 
     agent=com.usongon.ember
     helper=com.usongon.ember.helper
@@ -49,7 +67,10 @@ make_plists() {
     /usr/bin/codesign --verify --strict "$stage/emberd" || return 1
     cdhash=$(/usr/bin/codesign -d --verbose=4 "$stage/emberd" 2>&1 |
         /usr/bin/awk -F= '$1 == "CDHash" {print $2}') || return 1
-    [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]] || { echo "安装包缺少有效的守护进程 CDHash" >&2; return 1; }
+    [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]] || {
+        installer_message "The app is missing a valid daemon CDHash." "安装包缺少有效的守护进程 CDHash" >&2
+        return 1
+    }
     for label in "$agent" "$helper"; do
         file="$stage/$label.plist"
         /usr/bin/plutil -create xml1 "$file"
@@ -76,7 +97,7 @@ stop_job() {
             /bin/launchctl print "$1" >/dev/null 2>&1 || return 0
             /bin/sleep 0.1
         done
-        echo "launchd 未能停止 $1" >&2
+        installer_message "launchd could not stop $1." "launchd 未能停止 $1" >&2
         return 1
     fi
 }
@@ -93,9 +114,11 @@ bootstrap_agent() {
 
 restore_sleep() {
     /usr/bin/pmset -a disablesleep 0 || return 1
-    /usr/bin/pmset -g | /usr/bin/awk '
+    local failure
+    failure=$(installer_message 'Could not confirm that system sleep was restored.' '未能确认系统已恢复休眠')
+    /usr/bin/pmset -g | /usr/bin/awk -v failure="$failure" '
         tolower($1) == "sleepdisabled" || tolower($1) == "disablesleep" { found=1; restored=($2=="0") }
-        END { if (!found || !restored) { print "未能确认系统已恢复休眠" > "/dev/stderr"; exit 1 } }
+        END { if (!found || !restored) { print failure > "/dev/stderr"; exit 1 } }
     '
 }
 
@@ -105,9 +128,10 @@ lock_installer() {
     exec 9>>/private/var/run/com.usongon.ember.install.lock
     /usr/bin/perl -MFcntl=:flock -e '
         open my $fd, ">&=9" or die $!;
-        local $SIG{ALRM} = sub { die "Ember installer is busy; please retry.\n" };
+        my $busy = shift;
+        local $SIG{ALRM} = sub { die "$busy\n" };
         alarm 30; flock($fd, LOCK_EX) or die $!;
-    '
+    ' -- "$(installer_message 'The Ember installer is busy. Please try again.' 'Ember 安装程序正忙，请重试。')"
 }
 
 # Route every access to the user plist and any user-managed bin directory through the login UID.
@@ -153,7 +177,8 @@ wait_for_services() {
     local until=$((SECONDS + 15))
     while ! ready >/dev/null 2>&1; do
         if (( SECONDS >= until )); then
-            echo "后台服务未能通过当前版本的实时连接确认电源状态。" >&2
+            installer_message "The background service could not confirm the power state using the current version." \
+                "后台服务未能通过当前版本的实时连接确认电源状态。" >&2
             return 1
         fi
         /bin/sleep 0.5
@@ -176,7 +201,7 @@ stash_files() {
                 file_op "$i" /bin/mv -h "$path" "$previous/original"
             fi
         elif file_op "$i" /bin/test -e "$path"; then
-            echo "无法替换文件 $path，请检查文件类型。" >&2
+            installer_message "Could not replace $path. Check the file type." "无法替换文件 $path，请检查文件类型。" >&2
             return 1
         fi
         touched[$i]=true
@@ -221,7 +246,7 @@ finish_transaction() {
     trap '' INT HUP TERM
     set +e
     if (( rc != 0 )); then
-        echo "操作失败，正在恢复之前的后台服务。" >&2
+        installer_message "The operation failed. Restoring the previous background service." "操作失败，正在恢复之前的后台服务。" >&2
         if "$jobs_changed"; then
             stop_job "$domain/$agent" || failed=true
             stop_job "system/$helper" || failed=true
@@ -266,7 +291,11 @@ finish_transaction() {
         # An original left here after a failed rollback is retained for recovery.
         file_op "$i" /bin/rmdir "$dir" || failed=true
     done
-    if "$failed"; then echo "未能完整恢复或清理后台文件。请在 Ember 中点修复。" >&2; exit 1; fi
+    if "$failed"; then
+        installer_message "Some background files could not be restored or removed. Click Repair in Ember." \
+            "未能完整恢复或清理后台文件。请在 Ember 中点修复。" >&2
+        exit 1
+    fi
     exit "$rc"
 }
 

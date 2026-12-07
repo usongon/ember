@@ -28,28 +28,29 @@ arrow.line(to: NSPoint(x: 362, y: ay - 20))
 NSColor(calibratedRed: 0.45, green: 0.60, blue: 0.85, alpha: 0.9).setStroke()
 arrow.stroke()
 
-// 文案
-let title = "将 Ember 拖入「应用程序」" as NSString
-let tAttr: [NSAttributedString.Key: Any] = [
+// Finder draws the app, Applications alias and their labels in the middle of the image.
+func drawCentered(_ text: String, atY y: CGFloat, style: [NSAttributedString.Key: Any]) {
+    let line = text as NSString
+    let size = line.size(withAttributes: style)
+    line.draw(at: NSPoint(x: (W - size.width) / 2, y: y), withAttributes: style)
+}
+
+let titleStyle: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 17, weight: .medium),
     .foregroundColor: NSColor(calibratedRed: 0.30, green: 0.40, blue: 0.55, alpha: 1),
 ]
-let ts = title.size(withAttributes: tAttr)
-title.draw(at: NSPoint(x: (W - ts.width) / 2, y: 90), withAttributes: tAttr)
+drawCentered("Drag Ember to Applications", atY: 323, style: titleStyle)
+drawCentered("将 Ember 拖入「应用程序」", atY: 297, style: titleStyle)
 
-let hints = [
-    "这个测试版还没经过 Apple 公证。如果首次打开提示「Apple 无法验证」，请先点「完成」。",
-    "确认来自 github.com/usongon/ember 后，可在「系统设置 → 隐私与安全性」里为 Ember 点「仍要打开」。"
-]
 let hintStyle: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 12),
     .foregroundColor: NSColor(calibratedRed: 0.28, green: 0.34, blue: 0.41, alpha: 1)
 ]
-for (i, hint) in hints.enumerated() {
-    let line = hint as NSString
-    let width = line.size(withAttributes: hintStyle).width
-    line.draw(at: NSPoint(x: (W - width) / 2, y: 58 - CGFloat(i) * 19), withAttributes: hintStyle)
-}
+drawCentered("Apple hasn’t notarized this beta. If macOS can’t verify Ember, click Done.", atY: 91, style: hintStyle)
+drawCentered("If you trust the download from github.com/usongon/ember, open System Settings → Privacy & Security", atY: 74, style: hintStyle)
+drawCentered("and click Open Anyway next to Ember.", atY: 57, style: hintStyle)
+drawCentered("此测试版尚未经过 Apple 公证。若 macOS 无法验证 Ember，请先点「完成」。", atY: 30, style: hintStyle)
+drawCentered("若信任来自 github.com/usongon/ember 的安装包，请在「系统设置 → 隐私与安全性」中点 Ember 旁的「仍要打开」。", atY: 12, style: hintStyle)
 
 NSGraphicsContext.restoreGraphicsState()
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "background.png"

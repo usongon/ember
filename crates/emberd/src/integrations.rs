@@ -4,6 +4,7 @@ mod shared;
 #[cfg(test)]
 mod tests;
 
+use crate::ui_language;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -57,7 +58,7 @@ fn parse_action(action: &str) -> Result<Action, String> {
         "install" => Ok(Action::Install),
         "remove" => Ok(Action::Remove),
         "status" => Ok(Action::Status),
-        _ => Err(format!("未知集成操作 {action}")),
+        _ => Err(ui_language::message!("Unknown integration action {action}", "未知集成操作 {action}")),
     }
 }
 
@@ -91,7 +92,7 @@ fn from_env(tool: &str, action: Action) -> Result<Status, String> {
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
     };
-    let home = env_dir("HOME").ok_or("无法确定用户主目录")?;
+    let home = env_dir("HOME").ok_or(ui_language::text("Could not determine the user's home directory", "无法确定用户主目录"))?;
     run(
         tool,
         action,
@@ -143,14 +144,14 @@ fn run(
             QODER.len(),
         ),
         "antigravity" => (home.join(".gemini/config/plugins/ember"), 2),
-        _ => return Err(format!("未知工具 {tool}")),
+        _ => return Err(ui_language::message!("Unknown tool {tool}", "未知工具 {tool}")),
     };
     if tool != "antigravity" && path.is_symlink() {
         path = path
             .canonicalize()
-            .map_err(|e| format!("{}：{e}", path.display()))?;
+            .map_err(|e| ui_language::message!("{}: {e}", "{}：{e}", path.display()))?;
     }
-    let parent = path.parent().ok_or("配置目录无效")?;
+    let parent = path.parent().ok_or(ui_language::text("Invalid configuration directory", "配置目录无效"))?;
     let update = || -> io::Result<usize> {
         if action == Action::Install {
             fs::DirBuilder::new()
@@ -177,7 +178,7 @@ fn run(
             _ => plugin::configure(&path, action),
         }
     };
-    let found = update().map_err(|e| format!("{}：{e}", path.display()))?;
+    let found = update().map_err(|e| ui_language::message!("{}: {e}", "{}：{e}", path.display()))?;
     Ok(Status { found, total, path })
 }
 
@@ -198,7 +199,7 @@ fn handler(tool: &str, event: &str) -> Value {
 fn read_file(path: &Path) -> io::Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => fs::read_to_string(path).map(Some),
-        Ok(_) => Err(io::Error::other(format!("{} 不是普通文件", path.display()))),
+        Ok(_) => Err(io::Error::other(ui_language::message!("{} is not a regular file", "{} 不是普通文件", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -218,7 +219,7 @@ fn write_atomic(path: &Path, before: Option<&str>, text: &str) -> io::Result<()>
         }
         file.sync_all()?;
         if read_file(path)?.as_deref() != before {
-            return Err(io::Error::other("配置已在保存期间更改，请重试"));
+            return Err(io::Error::other(ui_language::text("The configuration changed while being saved. Try again.", "配置已在保存期间更改，请重试")));
         }
         if before.is_some() {
             fs::rename(&temp, path)

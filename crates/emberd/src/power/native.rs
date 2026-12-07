@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn ember_lid_closed() -> i32;
     fn ember_external_display() -> i32;
     fn ember_thermal_state() -> i32;
+    fn ember_prefers_simplified_chinese() -> i32;
     fn ember_sleep_disabled() -> i32;
     fn ember_request_sleep() -> i32;
     pub(super) fn ember_create_idle_assertion(assertion: *mut u32) -> i32;
@@ -71,6 +72,10 @@ impl ThermalState {
     pub fn is_hot(self) -> bool {
         matches!(self, Self::Serious | Self::Critical)
     }
+}
+
+pub fn prefers_simplified_chinese() -> bool {
+    unsafe { ember_prefers_simplified_chinese() != 0 }
 }
 
 pub fn thermal_state() -> ThermalState {

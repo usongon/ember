@@ -55,14 +55,14 @@ final class Model: ObservableObject {
 
     var ready: Bool { service == .current }
     var statusTitle: String {
-        if busy { return "正在处理…" }
+        if busy { return L("Working…") }
         switch service {
-        case nil: return "正在检查后台服务"
-        case .absent: return "后台服务未启用"
-        case .needsUpdate: return "后台服务需要更新"
-        case .needsRepair: return "后台服务需要修复"
-        case .reconnecting: return "正在等待电源助手连接"
-        case .current: return live?.headline ?? (checking ? "正在连接后台服务" : "后台服务未连接")
+        case nil: return L("Checking background service")
+        case .absent: return L("Background service is off")
+        case .needsUpdate: return L("Background service needs an update")
+        case .needsRepair: return L("Background service needs repair")
+        case .reconnecting: return L("Waiting for the power helper")
+        case .current: return live?.headline ?? (checking ? L("Connecting to background service") : L("Background service disconnected"))
         }
     }
     var icon: String {
@@ -129,15 +129,19 @@ final class Model: ObservableObject {
         busy = true
         generation += 1
         live = nil
-        message = remove ? "正在移除后台服务…" : (service == .absent ? "正在启用后台服务…" : "正在更新或修复后台服务…")
+        if remove {
+            message = L("Removing background service…")
+        } else {
+            message = service == .absent ? L("Enabling background service…") : L("Updating or repairing background service…")
+        }
         Task {
             let (state, result) = await Task.detached { () -> (EmberService.State, String) in
                 let text: String
                 do {
                     if remove { try EmberService.uninstall() } else { try EmberService.install() }
-                    text = remove ? "后台服务已移除，设置已保留。" : ""
+                    text = remove ? L("Background service removed. Your settings were kept.") : ""
                 } catch EmberService.Failure.cancelled {
-                    text = remove ? "已取消移除。" : "已取消授权，可稍后重试。"
+                    text = remove ? L("Removal canceled.") : L("Authorization canceled. You can try again later.")
                 } catch {
                     text = error.localizedDescription
                 }
@@ -205,40 +209,44 @@ struct MenuPanel: View {
                 Text(model.statusTitle).font(.headline)
                 Spacer(minLength: 4)
                 Menu {
-                    Button("设置…", action: openSettings)
+                    Button(L("Settings…"), action: openSettings)
                     Divider()
-                    Button("退出菜单栏") { NSApp.terminate(nil) }
-                        .help("后台服务将继续运行").disabled(model.busy)
+                    Button(L("Quit Menu Bar")) { NSApp.terminate(nil) }
+                        .help(L("The background service will keep running.")).disabled(model.busy)
                 } label: {
                     Image(systemName: "ellipsis.circle").font(.system(size: 16))
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .accessibilityLabel("更多操作").help("更多操作")
+                .accessibilityLabel(L("More actions")).help(L("More actions"))
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
             if let live = model.live, model.ready {
                 VStack(alignment: .leading, spacing: 3) {
                     if live.status == "grace", live.hold, live.idle_protected == true {
-                        Text("暂时保持唤醒，稍后由 macOS 管理休眠。")
+                        Text(L("Keeping your Mac awake briefly before macOS takes over."))
                     }
                     ForEach(live.agents, id: \.name) { agent in
-                        Text("\(agent.name) · \(agent.sessions) 个会话")
+                        Text(agent.sessions == 1 ? L("%@ · 1 session", agent.displayName) : L("%@ · %lld sessions", agent.displayName, agent.sessions))
                     }
                     if let lid = live.lidDescription { Text(lid) }
                     if let battery = live.batteryDescription { Text(battery) }
                     if let until = LiveStatus.date(live.manual_until) {
-                        Text("\(until.formatted(date: .omitted, time: .shortened)) 恢复自动模式")
+                        Text(L("Automatic resumes at %@", until.formatted(date: .omitted, time: .shortened)))
                     }
                 }
                 .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10)
                 modeList(live)
                 if !live.helper.connected || live.helper.last_error != nil {
-                    serviceButton("修复后台服务…")
+                    serviceButton(L("Repair background service…"))
                 }
             } else if model.ready && model.checking {
                 modeList(nil)
             } else if let state = model.service, !model.busy, state != .current || !model.checking {
-                serviceButton(state == .absent ? "启用后台服务…" : state == .needsUpdate ? "更新后台服务…" : "修复后台服务…")
+                switch state {
+                case .absent: serviceButton(L("Enable background service…"))
+                case .needsUpdate: serviceButton(L("Update background service…"))
+                default: serviceButton(L("Repair background service…"))
+                }
             }
             if !model.message.isEmpty {
                 Text(model.message).font(.caption).textSelection(.enabled).padding(10)
@@ -251,14 +259,14 @@ struct MenuPanel: View {
     private func modeList(_ live: LiveStatus?) -> some View {
         VStack(spacing: 0) {
             Divider().padding(.horizontal, 8).padding(.vertical, 5)
-            ModeRow(title: "自动", selected: live?.manual == "auto") { model.setMode(["auto"]) }
-            ModeRow(title: "保持唤醒 1 小时", selected: live?.manual == "on" && live?.manual_until != nil) {
+            ModeRow(title: L("Automatic"), selected: live?.manual == "auto") { model.setMode(["auto"]) }
+            ModeRow(title: L("Stay awake for one hour"), selected: live?.manual == "on" && live?.manual_until != nil) {
                 model.setMode(["on", "--for", "1h"])
             }
-            ModeRow(title: "持续保持唤醒", selected: live?.manual == "on" && live?.manual_until == nil) {
+            ModeRow(title: L("Stay awake continuously"), selected: live?.manual == "on" && live?.manual_until == nil) {
                 model.setMode(["on"])
             }
-            ModeRow(title: "允许休眠", selected: live?.manual == "off") { model.setMode(["off"]) }
+            ModeRow(title: L("Allow sleep"), selected: live?.manual == "off") { model.setMode(["off"]) }
         }
         .disabled(model.busy || live == nil)
     }
@@ -304,11 +312,22 @@ final class SettingsModel: ObservableObject {
         updatingIntegrations = true
         defer { updatingIntegrations = false }
         do {
-            integrationMessage = try await Task.detached {
-                let args = remove ? ["integrate", tool, "--remove"] : ["integrate", tool]
-                return String(decoding: try EmberCLI.run(args), as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }.value
+            let args = remove ? ["integrate", tool, "--remove"] : ["integrate", tool]
+            _ = try await Task.detached { try EmberCLI.run(args) }.value
+            if remove {
+                integrationMessage = L("Integration removed.")
+            } else {
+                switch tool {
+                case "codex":
+                    integrationMessage = L("Integration settings saved. To review and trust Ember’s command, enter /hooks in Codex CLI or open Hooks settings in the desktop app.")
+                case "qoder":
+                    integrationMessage = L("Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check.")
+                case "antigravity":
+                    integrationMessage = L("Integration settings saved. In Antigravity, open Customizations → Installed and check that Ember is enabled, or enter /hooks in the CLI.")
+                default:
+                    integrationMessage = L("Integration settings saved.")
+                }
+            }
         } catch { integrationMessage = error.localizedDescription }
         await readIntegrations()
     }
@@ -324,7 +343,7 @@ final class SettingsModel: ObservableObject {
             message = ""
         } catch {
             saved = nil
-            message = "无法读取设置。\(error.localizedDescription)"
+            message = L("Couldn’t load settings. %@", error.localizedDescription)
         }
     }
 
@@ -343,7 +362,7 @@ final class SettingsModel: ObservableObject {
             }.value
             self.saved = updated
             draft = PreferencesDraft(updated)
-            message = "设置已保存。"
+            message = L("Settings saved.")
         } catch { message = error.localizedDescription }
     }
 }
@@ -373,7 +392,7 @@ struct SettingsView: View {
 
     private let tools = [
         ("claude", "Claude Code"), ("codex", "Codex"), ("qoder", "Qoder"),
-        ("qwenwork", "千问办公"), ("antigravity", "Antigravity"), ("workbuddy", "WorkBuddy CLI")
+        ("qwenwork", L("QwenWork")), ("antigravity", "Antigravity"), ("workbuddy", "WorkBuddy CLI")
     ]
     private func numberRow(_ title: String, value: Binding<String>, unit: String) -> some View {
         HStack(spacing: 6) {
@@ -394,9 +413,9 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             Button { toolsExpanded.toggle() } label: {
                 HStack(spacing: 6) {
-                    Text("自动识别的工具")
+                    Text(L("Automatically detected tools"))
                     Spacer()
-                    Text("已启用 \(tools.filter { !settings.draft.disabled.contains($0.0) }.count) 个")
+                    Text(L("%lld enabled", tools.filter { !settings.draft.disabled.contains($0.0) }.count))
                         .foregroundStyle(.secondary)
                     Image(systemName: toolsExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12)
@@ -404,7 +423,7 @@ struct SettingsView: View {
                 .frame(minHeight: 24).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue(toolsExpanded ? "已展开" : "已收起")
+            .accessibilityValue(toolsExpanded ? L("Expanded") : L("Collapsed"))
             if toolsExpanded {
                 LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
                           alignment: .leading, spacing: 10) {
@@ -426,25 +445,25 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
             if settings.saved != nil {
                 if model.portable {
-                    switchRow("合盖时继续运行", value: $settings.draft.withLidClosed)
-                    switchRow("使用电池时也保持唤醒", value: $settings.draft.onBattery)
+                    switchRow(L("Keep running with the lid closed"), value: $settings.draft.withLidClosed)
+                    switchRow(L("Stay awake on battery"), value: $settings.draft.onBattery)
                 }
-                numberRow("任务间歇时，继续保持唤醒", value: $settings.draft.grace, unit: "秒")
-                    .help("如果这段时间内任务没有继续，Ember 会结束保护。Mac 何时休眠由系统决定。")
+                numberRow(L("Stay awake between tasks for"), value: $settings.draft.grace, unit: L("sec"))
+                    .help(L("If the task stays idle this long, Ember lets macOS decide when your Mac sleeps."))
                 if model.portable && settings.draft.onBattery {
                     Divider()
-                    Text("低电量保护").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                    numberRow("电量低于此值时允许休眠", value: $settings.draft.threshold, unit: "%")
-                    switchRow("触发低电量保护时通知我", value: $settings.draft.notify)
+                    Text(L("Low battery protection")).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    numberRow(L("Allow sleep below"), value: $settings.draft.threshold, unit: "%")
+                    switchRow(L("Notify me when low battery protection starts"), value: $settings.draft.notify)
                 }
                 Divider()
                 toolsList
                 Divider()
                 eventIntegrations
             } else if settings.busy {
-                ProgressView("正在读取设置…").controlSize(.small)
+                ProgressView(L("Loading settings…")).controlSize(.small)
             } else {
-                Button("重新读取设置") { Task { await settings.load() } }
+                Button(L("Reload settings")) { Task { await settings.load() } }
             }
             if !settings.message.isEmpty { Text(settings.message).font(.callout).textSelection(.enabled) }
             if !model.message.isEmpty { Text(model.message).font(.callout).textSelection(.enabled) }
@@ -456,9 +475,9 @@ struct SettingsView: View {
     }
 
     private var eventIntegrations: some View {
-        DisclosureGroup("任务开始和结束时通知 Ember", isExpanded: $eventsExpanded) {
+        DisclosureGroup(L("Notify Ember when tasks start and finish"), isExpanded: $eventsExpanded) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("接入后，工具会直接告诉 Ember 任务状态。点击「接入」会更新该工具的个人配置。")
+                Text(L("Connected tools report task activity directly to Ember. Choose Connect to update a tool’s user configuration."))
                     .font(.callout).foregroundStyle(.secondary)
                 ForEach(["Antigravity", "Codex", "Qoder"], id: \.self) { name in
                     let id = name.lowercased()
@@ -469,24 +488,24 @@ struct SettingsView: View {
                         Spacer()
                         if let configured = state?.installed {
                             if disabled {
-                                Text("自动识别已关闭").font(.caption).foregroundStyle(.secondary)
+                                Text(L("Auto-detection off")).font(.caption).foregroundStyle(.secondary)
                             } else if configured {
-                                Text(state?.last_event_at == nil ? "已配置" : "已收到事件")
+                                Text(state?.last_event_at == nil ? L("Configured") : L("Event received"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
-                            Button(configured ? "移除接入" : "接入") {
+                            Button(configured ? L("Disconnect") : L("Connect")) {
                                 Task { await settings.changeIntegration(id, remove: configured) }
                             }
                             .disabled(!configured && (model.service != .current || disabled))
                         } else if let error = state?.error {
                             Text(error).font(.caption).foregroundStyle(.secondary)
                         } else {
-                            Text(settings.updatingIntegrations ? "读取中…" : "状态未知").foregroundStyle(.secondary)
+                            Text(settings.updatingIntegrations ? L("Loading…") : L("Unknown status")).foregroundStyle(.secondary)
                         }
                     }
                 }
-                if model.service != .current { Text("启用或更新 Ember 后台服务后即可接入。").font(.callout) }
-                Button("刷新状态") { Task { await settings.refreshIntegrations() } }
+                if model.service != .current { Text(L("Enable or update Ember’s background service to connect a tool.")).font(.callout) }
+                Button(L("Refresh status")) { Task { await settings.refreshIntegrations() } }
                     .controlSize(.small)
                 if !settings.integrationMessage.isEmpty { Text(settings.integrationMessage).font(.callout).textSelection(.enabled) }
             }
@@ -507,13 +526,13 @@ struct SettingsView: View {
             Divider()
             HStack {
                 if let state = model.service, state != .absent {
-                    Menu("后台服务") {
-                        Button("移除后台服务…", role: .destructive) { confirmRemoval = true }
+                    Menu(L("Background service")) {
+                        Button(L("Remove background service…"), role: .destructive) { confirmRemoval = true }
                     }
                     .menuStyle(.borderlessButton).fixedSize().disabled(model.busy)
                 }
                 Spacer()
-                Button("保存设置") { Task { await settings.save() } }
+                Button(L("Save settings")) { Task { await settings.save() } }
                     .disabled(!settings.dirty || settings.busy)
             }.padding(.horizontal, 20).padding(.vertical, 10)
         }
@@ -521,9 +540,9 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(SettingsWindowFocus().frame(width: 0, height: 0).accessibilityHidden(true))
         .task { await settings.load() }
-        .alert("移除后台服务？", isPresented: $confirmRemoval) {
-            Button("取消", role: .cancel) {}
-            Button("移除", role: .destructive) { model.changeService(remove: true) }
-        } message: { Text("Ember 将停止保持唤醒。你的设置会保留，之后可以重新启用。") }
+        .alert(L("Remove background service?"), isPresented: $confirmRemoval) {
+            Button(L("Cancel"), role: .cancel) {}
+            Button(L("Remove"), role: .destructive) { model.changeService(remove: true) }
+        } message: { Text(L("Ember will stop keeping your Mac awake. Your settings will be kept so you can enable it again later.")) }
     }
 }

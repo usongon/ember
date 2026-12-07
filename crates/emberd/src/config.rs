@@ -1,3 +1,4 @@
+use crate::ui_language;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -83,45 +84,44 @@ fn basename(s: &str) -> &str {
 }
 
 pub fn validate(cfg: &Config) -> Result<()> {
-    if cfg.tick_secs < 1 { return Err(Error::Config("tick_secs 必须 >= 1".into())); }
+    if cfg.tick_secs < 1 { return Err(Error::Config(ui_language::text("tick_secs must be at least 1", "tick_secs 必须 >= 1").into())); }
     if !(1..=99).contains(&cfg.battery_threshold) {
-        return Err(Error::Config("battery_threshold 必须在 1..=99".into()));
+        return Err(Error::Config(ui_language::text("battery_threshold must be between 1 and 99", "battery_threshold 必须在 1..=99").into()));
     }
     if cfg.battery_hysteresis > 50 {
-        return Err(Error::Config("battery_hysteresis 必须在 0..=50".into()));
+        return Err(Error::Config(ui_language::text("battery_hysteresis must be between 0 and 50", "battery_hysteresis 必须在 0..=50").into()));
     }
     if cfg.preset_freshness_secs < 1 {
-        return Err(Error::Config("preset_freshness_secs 必须 >= 1（设 0 会废掉全部内置预设）".into()));
+        return Err(Error::Config(ui_language::text("preset_freshness_secs must be at least 1 to enable preset detection", "preset_freshness_secs 必须 >= 1（设 0 会废掉全部内置预设）").into()));
     }
     if cfg.lease_default_ttl_secs < 1 || cfg.lease_max_lifetime_secs < 1 {
-        return Err(Error::Config("lease_default_ttl_secs / lease_max_lifetime_secs 必须 >= 1".into()));
+        return Err(Error::Config(ui_language::text("lease_default_ttl_secs and lease_max_lifetime_secs must each be at least 1", "lease_default_ttl_secs / lease_max_lifetime_secs 必须 >= 1").into()));
     }
     for d in &cfg.disabled_presets {
         if !crate::presets::PRESETS.iter().any(|p| p.id == d) {
-            return Err(Error::Config(format!("disabled_presets 含未知预设 id：{d}")));
+            return Err(Error::Config(ui_language::message!("Unknown preset ID in disabled_presets: {d}", "disabled_presets 含未知预设 id：{d}")));
         }
     }
     for r in &cfg.process_rules {
         // regex 前缀未实现（P4 shortcut）：加载期拒绝，杜绝静默 no-op 与 IDE 守卫绕过。
         if r.match_.starts_with("regex:") {
-            return Err(Error::Config(format!("regex 匹配未实现，请用精确进程名：{}", r.match_)));
+            return Err(Error::Config(ui_language::message!("Regex matching is unavailable. Use an exact process name: {}", "regex 匹配未实现，请用精确进程名：{}", r.match_)));
         }
         let name = basename(&r.match_);
         if IDE_HOSTS.contains(&name) {
-            return Err(Error::Config(format!(
-                "IDE 宿主 {name} 的进程证据是误导证据（keepresso 实测裁定），请用 lease/file 源"
+            return Err(Error::Config(ui_language::message!("The IDE host process {name} cannot identify active tasks. Use a lease or file rule.", "IDE 宿主 {name} 的进程证据是误导证据（keepresso 实测裁定），请用 lease/file 源"
             )));
         }
         if r.mode == Mode::Cpu {
             match r.threshold_percent {
                 Some(t) if t > 0.0 => {}
-                _ => return Err(Error::Config(format!("cpu 模式规则 {name} 缺 threshold_percent（须 > 0）"))),
+                _ => return Err(Error::Config(ui_language::message!("CPU rule {name} requires a positive threshold_percent", "cpu 模式规则 {name} 缺 threshold_percent（须 > 0）"))),
             }
         }
     }
     for r in &cfg.file_rules {
         if r.freshness_window_secs < 1 {
-            return Err(Error::Config("file freshness_window_secs 必须 >= 1".into()));
+            return Err(Error::Config(ui_language::text("file freshness_window_secs must be at least 1", "file freshness_window_secs 必须 >= 1").into()));
         }
     }
     Ok(())
@@ -129,7 +129,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
 
 fn parse(text: &str) -> Result<Config> {
     let cfg: Config = toml::from_str(text)
-        .map_err(|e| Error::Config(format!("TOML 解析失败：{e}")))?;
+        .map_err(|e| Error::Config(ui_language::message!("Could not parse TOML: {e}", "TOML 解析失败：{e}")))?;
     validate(&cfg)?;
     Ok(cfg)
 }
@@ -138,7 +138,7 @@ fn read_source(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
-        Err(e) => Err(Error::Config(format!("读取 {} 失败：{e}", path.display()))),
+        Err(e) => Err(Error::Config(ui_language::message!("Could not read {}: {e}", "读取 {} 失败：{e}", path.display()))),
     }
 }
 
@@ -152,13 +152,13 @@ pub fn load(path: &Path) -> Result<Config> {
 fn patched_text(text: &str, patch: &serde_json::Map<String, serde_json::Value>) -> Result<String> {
     let current = serde_json::to_value(parse(text)?)?;
     let mut document: toml_edit::DocumentMut = text.parse()
-        .map_err(|e| Error::Config(format!("TOML 解析失败：{e}")))?;
+        .map_err(|e| Error::Config(ui_language::message!("Could not parse TOML: {e}", "TOML 解析失败：{e}")))?;
     // 使用配置类型转换 JSON，例如 presence 规则的 threshold_percent 可以为 null。
     let typed: Config = serde_json::from_value(serde_json::Value::Object(patch.clone()))
-        .map_err(|e| Error::Config(format!("配置无效：{e}")))?;
+        .map_err(|e| Error::Config(ui_language::message!("Invalid configuration: {e}", "配置无效：{e}")))?;
     let normalized = serde_json::to_value(&typed)?;
     let changes = toml_edit::ser::to_document(&typed)
-        .map_err(|e| Error::Config(format!("配置无效：{e}")))?;
+        .map_err(|e| Error::Config(ui_language::message!("Invalid configuration: {e}", "配置无效：{e}")))?;
     let mut changed = false;
     for (key, mut value) in changes.into_table() {
         let key = key.as_str();
@@ -180,7 +180,7 @@ fn patched_text(text: &str, patch: &serde_json::Map<String, serde_json::Value>) 
 /// 所有设置客户端在同一把锁下合并最新文件。锁与目标文件分开，原子替换后仍然有效。
 pub fn apply_patch(path: &Path, patch: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
     let path = if path.is_symlink() { path.canonicalize()? } else { path.to_owned() };
-    let parent = path.parent().ok_or_else(|| Error::Config("配置目录无效".into()))?;
+    let parent = path.parent().ok_or_else(|| Error::Config(ui_language::text("Invalid configuration directory", "配置目录无效").into()))?;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
     let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
         .open(path.with_added_extension("lock"))?;
@@ -200,7 +200,7 @@ pub fn apply_patch(path: &Path, patch: &serde_json::Map<String, serde_json::Valu
         file.sync_all()?;
         // 编辑器可能没有使用这把锁。检测到变化后保留其内容，由用户重试。
         if read_source(&path)? != original {
-            return Err(Error::Config("配置文件在保存期间已修改，请重试".into()));
+            return Err(Error::Config(ui_language::text("The configuration file changed while being saved. Try again.", "配置文件在保存期间已修改，请重试").into()));
         }
         fs::rename(&tmp, &path)?;
         Ok(())

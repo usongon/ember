@@ -119,6 +119,17 @@ int ember_external_display(void) {
     return 0;
 }
 
+// The LaunchAgent runs outside Ember.app, so read the app’s language preferences.
+int ember_prefers_simplified_chinese(void) {
+    @autoreleasepool {
+        NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.usongon.ember"];
+        NSArray *languages = [defaults stringArrayForKey:@"AppleLanguages"];
+        NSArray *matches = [NSBundle preferredLocalizationsFromArray:@[@"en", @"zh-Hans"]
+            forPreferences:languages.count ? languages : NSLocale.preferredLanguages];
+        return [matches.firstObject isEqualToString:@"zh-Hans"];
+    }
+}
+
 int ember_thermal_state(void) {
     @autoreleasepool {
         return (int)NSProcessInfo.processInfo.thermalState;

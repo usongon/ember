@@ -3,6 +3,14 @@ import Foundation
 @main
 struct PresentationTests {
     static func main() throws {
+        let expected = ProcessInfo.processInfo.environment["EMBER_EXPECTED_LANGUAGE"] ?? "en"
+        precondition(EmberLocalization.language == expected, "Expected \(expected), got \(EmberLocalization.language)")
+        let chinese = expected == "zh-Hans"
+        precondition(L("Settings…") == (chinese ? "设置…" : "Settings…"))
+        precondition(L("%@ · 1 session", "Codex") == (chinese ? "Codex · 1 个会话" : "Codex · 1 session"))
+        precondition(L("%@ · %lld sessions", "Codex", 2) == (chinese ? "Codex · 2 个会话" : "Codex · 2 sessions"))
+        precondition(LiveStatus.Agent(name: "transcript", sessions: 1).displayName == (chinese ? "会话日志" : "Session log"))
+        precondition(LiveStatus.Agent(name: "custom-agent", sessions: 2).displayName == "custom-agent")
         let json = """
         {"grace_secs":900,"battery_threshold":80,"notify":true,"disabled_presets":[],
          "keep_awake_on_battery":true,"keep_awake_with_lid_closed":true}
@@ -30,27 +38,27 @@ struct PresentationTests {
             let deadline = ISO8601DateFormatter().string(from: Date().addingTimeInterval(delay))
             let timed = grace.replacingOccurrences(of: "\"agents\":[]", with: "\"agents\":[],\"grace_until\":\"\(deadline)\"")
             let waiting = try JSONDecoder().decode(LiveStatus.self, from: Data(timed.utf8))
-            precondition(waiting.headline == "暂未检测到任务")
+            precondition(waiting.headline == (chinese ? "暂未检测到任务" : "No tasks detected"))
         }
         let portable = snapshot.replacingOccurrences(of: "\"present\":false", with: "\"present\":true")
         let degraded = try JSONDecoder().decode(LiveStatus.self, from: Data(portable.utf8))
-        precondition(degraded.lidDescription == "合盖保护不可用，请保持开盖")
+        precondition(degraded.lidDescription == (chinese ? "合盖保护不可用，请保持开盖" : "Keep the lid open. Lid-closed protection is unavailable."))
         let releasing = portable.replacingOccurrences(of: "\"status\":\"holding\"", with: "\"status\":\"idle\"")
             .replacingOccurrences(of: "\"hold\":true", with: "\"hold\":false")
             .replacingOccurrences(of: "\"desired_disablesleep\":true", with: "\"desired_disablesleep\":false")
             .replacingOccurrences(of: "\"actual\":null", with: "\"actual\":true")
         let pending = try JSONDecoder().decode(LiveStatus.self, from: Data(releasing.utf8))
-        precondition(pending.headline == "正在恢复系统休眠设置")
+        precondition(pending.headline == (chinese ? "正在恢复系统休眠设置" : "Restoring system sleep settings"))
         let released = releasing.replacingOccurrences(of: "\"actual\":true", with: "\"actual\":false")
             .replacingOccurrences(of: "\"connected\":false", with: "\"connected\":true")
         let idle = try JSONDecoder().decode(LiveStatus.self, from: Data(released.utf8))
-        precondition(idle.headline == "休眠由 macOS 管理")
+        precondition(idle.headline == (chinese ? "休眠由 macOS 管理" : "macOS manages sleep"))
         let low = releasing.replacingOccurrences(of: "\"idle\"", with: "\"blocked\",\"blocked_reason\":\"low_battery\",\"battery_threshold\":30")
             .replacingOccurrences(of: "\"actual\":true", with: "\"actual\":false")
             .replacingOccurrences(of: "\"connected\":false", with: "\"connected\":true")
             .replacingOccurrences(of: "\"percent\":null", with: "\"percent\":24")
         let blocked = try JSONDecoder().decode(LiveStatus.self, from: Data(low.utf8))
-        precondition(blocked.headline == "电量低于 30%，已允许休眠")
-        print("Settings changes and live protection states passed.")
+        precondition(blocked.headline == (chinese ? "电量低于 30%，已允许休眠" : "Battery below 30%. Sleep is allowed."))
+        print("Settings and live protection states passed in \(expected).")
     }
 }

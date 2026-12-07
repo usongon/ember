@@ -21,12 +21,14 @@ mkdir -p "$stage" "$fixture/jobs"
 # Live snapshots with the same public version must identify both backend builds.
 (
     expected_version=0.0.2
-    expected_build=7
+    expected_build=$(cat "$(dirname "$0")/../../crates/ember-proto/BACKEND_BUILD")
+    previous_build=$((expected_build - 1))
     job_running() { return 0; }
     as_user() {
         if [[ "$1" == "$stage/ember" ]]; then printf '%s\n' "$snapshot"; else "$@"; fi
     }
-    for builds in '7 7' '6 7' '7 6' 'null 7' '7 null' 'null null'; do
+    for builds in "$expected_build $expected_build" "$previous_build $expected_build" "$expected_build $previous_build" \
+                  "null $expected_build" "$expected_build null" 'null null'; do
         read -r db hb <<<"$builds"
         snapshot='{"daemon_version":"0.0.2","desired_disablesleep":false,"helper":{"version":"0.0.2","connected":true,"actual":false}}'
         snapshot=$(/usr/bin/perl -MJSON::PP -e '
@@ -34,7 +36,7 @@ mkdir -p "$stage" "$fixture/jobs"
             $data->{daemon_build} = 0 + $db unless $db eq "null";
             $data->{helper}{build} = 0 + $hb unless $hb eq "null";
             print encode_json($data)' "$snapshot" "$db" "$hb")
-        if [[ "$builds" == '7 7' ]]; then
+        if [[ "$db" == "$expected_build" && "$hb" == "$expected_build" ]]; then
             ready || { echo 'matching builds rejected' >&2; exit 1; }
         elif ready; then
             echo "stale build accepted: $builds" >&2; exit 1

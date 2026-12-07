@@ -9,8 +9,10 @@ mkdir -p "$app/MacOS" "$app/Resources/bin" "$app/Resources/test-home"
 target_dir="${CARGO_TARGET_DIR:-$tmp/target}"
 cargo build --locked --target-dir "$target_dir" -p emberd --bin ember
 cp "$target_dir/debug/ember" "$app/Resources/bin/fixture-ember"
+cp -R shell/en.lproj shell/zh-Hans.lproj "$app/Resources/"
 cat > "$app/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleIdentifier</key><string>local.ember.menu-layout-tests</string>
 <key>CFBundleExecutable</key><string>LayoutTests</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -28,12 +30,15 @@ case "$1" in
         sleep 0.2
         cat "$bin/../status.json" ;;
     config|integrate)
-        exec /usr/bin/env -i HOME="$bin/../test-home" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$bin/fixture-ember" "$@" ;;
+        exec /usr/bin/env -i EMBER_UI_LANGUAGE="$EMBER_UI_LANGUAGE" HOME="$bin/../test-home" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$bin/fixture-ember" "$@" ;;
     *) exit 1 ;;
 esac
 CLI
 chmod +x "$app/Resources/bin/ember"
 swiftc -parse-as-library -target arm64-apple-macosx13.0 \
-  shell/EmberApp.swift shell/EmberMenuBar.swift shell/EmberState.swift shell/tests/MenuBarLayoutTests.swift \
+  shell/EmberLocalization.swift shell/EmberApp.swift shell/EmberMenuBar.swift shell/EmberState.swift shell/tests/MenuBarLayoutTests.swift \
   -o "$app/MacOS/LayoutTests"
-HOME="$app/Resources/test-home" CFFIXED_USER_HOME="$app/Resources/test-home" "$app/MacOS/LayoutTests"
+for language in en zh-Hans; do
+    HOME="$app/Resources/test-home" CFFIXED_USER_HOME="$app/Resources/test-home" \
+        "$app/MacOS/LayoutTests" -AppleLanguages "($language)"
+done

@@ -43,9 +43,19 @@ fn build_sources(cfg: &Config, leases_dir: &Path, changed: Arc<dyn Fn(bool) + Se
 fn rules_sig(cfg: &Config) -> String {
     format!("{:?}|{:?}|{:?}|{}", cfg.process_rules, cfg.file_rules, cfg.disabled_presets, cfg.preset_freshness_secs)
 }
-fn notify(msg: &str) {
+fn low_battery_message(threshold: u8, simplified_chinese: bool) -> String {
+    if simplified_chinese {
+        format!("电量低于 {threshold}%，Ember 将允许 Mac 休眠。")
+    } else {
+        format!("Battery below {threshold}%. Ember will let your Mac sleep.")
+    }
+}
+
+fn notify_low_battery(threshold: u8) {
+    let message = low_battery_message(threshold, native::prefers_simplified_chinese());
+    let script = "on run argv\n display notification (item 1 of argv) with title \"Ember\"\nend run";
     let _ = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &format!("display notification \"{msg}\" with title \"Ember\"")])
+        .args(["-e", script, &message])
         .spawn();
 }
 fn idle_snapshot() -> StateSnapshot {
@@ -310,7 +320,7 @@ fn main() {
         let decision = engine::evaluate(&inputs, &mut mem, now, &params);
         if decision.blocked_reason == Some(BlockedReason::LowBattery)
             && current_snap.blocked_reason != decision.blocked_reason && cfg.notify {
-            notify(&format!("电量低于 {}%，Ember 将允许 Mac 休眠。", cfg.battery_threshold));
+            notify_low_battery(cfg.battery_threshold);
         }
         inputs.battery.veto = mem.guard_latched;
 
@@ -438,6 +448,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn low_battery_notification_uses_the_configured_threshold_in_both_languages() {
+        assert_eq!(low_battery_message(18, false), "Battery below 18%. Ember will let your Mac sleep.");
+        assert_eq!(low_battery_message(32, true), "电量低于 32%，Ember 将允许 Mac 休眠。");
+    }
+
     #[test]
     fn unreadable_history_does_not_delay_an_explicit_release_or_thermal_protection() {
         assert!(can_release_without_activity(ManualMode::Off, None));

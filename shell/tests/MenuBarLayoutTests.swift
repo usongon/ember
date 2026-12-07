@@ -101,7 +101,7 @@ private final class ClickProbe: NSView {
     }
 
     @objc private func shortcutOpened(_ note: Notification) {
-        guard let menu = note.object as? NSMenu, menu.items.contains(where: { $0.title == "退出菜单栏" }) else { return }
+        guard let menu = note.object as? NSMenu, menu.items.contains(where: { $0.title == L("Quit Menu Bar") }) else { return }
         // AppKit tracks menus in a nested run loop. Inspect the window after it appears.
         let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkShortcut(_:)), userInfo: menu, repeats: false)
         RunLoop.main.add(timer, forMode: .common)
@@ -115,7 +115,7 @@ private final class ClickProbe: NSView {
                 abs(w.frame.height - menu.size.height) <= 8 && (w.frame.minX...w.frame.maxX).contains(icon.midX) &&
                 (0...12).contains(icon.minY - w.frame.maxY)
         }
-        require(positioned && menu.item(withTitle: "退出菜单栏")?.isEnabled == true, "shortcut menu misplaced or Quit unavailable")
+        require(positioned && menu.item(withTitle: L("Quit Menu Bar"))?.isEnabled == true, "shortcut menu misplaced or Quit unavailable")
         shortcutMenus += 1
         menu.cancelTracking()
     }
@@ -248,7 +248,7 @@ private final class ClickProbe: NSView {
         await wait(for: "panel before opening settings") { self.popover!.isShown }
         host.rootView.openSettings()
         await wait(for: "settings to replace panel") {
-            !self.popover!.isShown && NSApp.windows.contains { $0.isVisible && $0.title == "Ember 设置" }
+            !self.popover!.isShown && NSApp.windows.contains { $0.isVisible && $0.title == L("Ember Settings") }
         }
         await checkSettingsIntegrations()
         print("Menu bar layout checks passed")

@@ -40,10 +40,10 @@ struct PreferencesDraft: Equatable {
 
     func changes(from saved: Preferences) throws -> [String: Any] {
         guard let seconds = UInt64(grace.trimmingCharacters(in: .whitespaces)) else {
-            throw InputError(detail: "等待时间需要填写 0 或更大的整数。")
+            throw InputError(detail: L("Enter a whole number of seconds, 0 or greater."))
         }
         guard let percent = Int(threshold.trimmingCharacters(in: .whitespaces)), (1...99).contains(percent) else {
-            throw InputError(detail: "电量需要填写 1 到 99 之间的整数。")
+            throw InputError(detail: L("Enter a whole number between 1 and 99 for the battery level."))
         }
         var patch: [String: Any] = [:]
         if seconds != saved.graceSecs { patch["grace_secs"] = seconds }
@@ -70,7 +70,18 @@ struct LiveStatus: Decodable {
         let actual: Bool?
         let last_error: String?
     }
-    struct Agent: Decodable { let name: String; let sessions: Int }
+    struct Agent: Decodable {
+        let name: String
+        let sessions: Int
+
+        var displayName: String {
+            switch name {
+            case "千问办公": return L("QwenWork")
+            case "transcript": return L("Session log")
+            default: return name
+            }
+        }
+    }
 
     let status: String
     let hold: Bool
@@ -97,48 +108,50 @@ struct LiveStatus: Decodable {
 
     var headline: String {
         if !hold {
-            if helper.actual == true { return "正在恢复系统休眠设置" }
+            if helper.actual == true { return L("Restoring system sleep settings") }
             if helper.actual == nil || !helper.connected || helper.last_error != nil {
-                return "暂时无法确认休眠状态"
+                return L("Unable to confirm sleep status")
             }
         }
         if hold && idle_protected != true {
-            return idle_protected == nil ? "正在确认唤醒保护" : "唤醒保护未生效"
+            return idle_protected == nil ? L("Checking sleep protection") : L("Sleep protection is inactive")
         }
         switch (status, blocked_reason) {
-        case ("blocked", "thermal"): return "合盖时温度过高，已允许休眠"
-        case ("blocked", "battery_policy"): return "使用电池，已允许休眠"
-        case ("blocked", "battery_unknown"): return "无法确认电量，已允许休眠"
-        case ("blocked", "invalid_config"): return "设置有误，已允许休眠"
+        case ("blocked", "thermal"): return L("Too hot with the lid closed. Sleep is allowed.")
+        case ("blocked", "battery_policy"): return L("On battery power. Sleep is allowed.")
+        case ("blocked", "battery_unknown"): return L("Battery level unknown. Sleep is allowed.")
+        case ("blocked", "invalid_config"): return L("Invalid settings. Sleep is allowed.")
         case ("blocked", _):
             if battery.stale != true, let level = battery.percent, let limit = battery_threshold, level < limit {
-                return "电量低于 \(limit)%，已允许休眠"
+                return L("Battery below %lld%%. Sleep is allowed.", limit)
             }
-            return "低电量保护中，已允许休眠"
-        case ("grace", _): return "暂未检测到任务"
-        case ("holding", _): return "正在保持唤醒"
-        default: return "休眠由 macOS 管理"
+            return L("Low battery. Sleep is allowed.")
+        case ("grace", _): return L("No tasks detected")
+        case ("holding", _): return L("Keeping your Mac awake")
+        default: return L("macOS manages sleep")
         }
     }
 
     var batteryDescription: String? {
         guard battery.present == true else { return nil }
-        guard let percent = battery.percent else { return "暂时无法读取电量" }
-        if battery.stale == true { return "上次读到的电量为 \(percent)%" }
-        return "\(battery.charging == true ? "已接电源" : "使用电池") · \(percent)%"
+        guard let percent = battery.percent else { return L("Battery level unavailable") }
+        if battery.stale == true { return L("Last battery reading: %lld%%", percent) }
+        return battery.charging == true
+            ? L("Power adapter · %lld%%", percent)
+            : L("On battery · %lld%%", percent)
     }
 
     var lidDescription: String? {
         guard battery.present != false else { return nil }
         if desired_disablesleep {
             return helper.connected && helper.actual == true && helper.last_error == nil
-                ? "合盖后仍可运行" : "合盖保护不可用，请保持开盖"
+                ? L("Your Mac can run with the lid closed") : L("Keep the lid open. Lid-closed protection is unavailable.")
         }
-        if helper.actual == true { return "正在恢复合盖休眠设置" }
+        if helper.actual == true { return L("Restoring lid-closed sleep settings") }
         if !helper.connected || helper.actual == nil || helper.last_error != nil {
-            return "暂时无法确认合盖状态"
+            return L("Unable to confirm lid-closed sleep status")
         }
-        return hold ? "合盖后按系统设置休眠" : nil
+        return hold ? L("Closing the lid follows system sleep settings") : nil
     }
 }
 
@@ -151,10 +164,13 @@ struct IntegrationStatus: Decodable {
 enum EmberCLI {
     // Read stdout/stderr before waiting; a large custom config can fill a pipe.
     static func run(_ args: [String]) throws -> Data {
-        guard let resources = Bundle.main.resourceURL else { throw InputError(detail: "找不到应用资源。") }
+        guard let resources = Bundle.main.resourceURL else { throw InputError(detail: L("App resources could not be found.")) }
         let process = Process()
         process.executableURL = resources.appendingPathComponent("bin/ember")
         process.arguments = args
+        var environment = ProcessInfo.processInfo.environment
+        environment["EMBER_UI_LANGUAGE"] = EmberLocalization.language
+        process.environment = environment
         process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -164,7 +180,7 @@ enum EmberCLI {
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             let detail = String(decoding: data.prefix(2048), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw InputError(detail: detail.isEmpty ? "命令执行失败，请重试。" : detail)
+            throw InputError(detail: detail.isEmpty ? L("Command failed. Please try again.") : detail)
         }
         return data
     }

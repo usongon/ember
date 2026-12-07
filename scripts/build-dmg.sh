@@ -35,6 +35,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleName</key><string>Ember</string>
   <key>CFBundleDisplayName</key><string>Ember</string>
   <key>CFBundleIdentifier</key><string>com.usongon.ember</string>
@@ -54,6 +55,7 @@ codesign --force --sign - --options runtime "$daemon"
 codesign --verify --strict "$daemon"
 daemon_cdhash=$(codesign -d --verbose=4 "$daemon" 2>&1 | awk -F= '$1 == "CDHash" {print $2}')
 [[ "$daemon_cdhash" =~ ^[0-9a-f]{40}$ ]]
+cp -R shell/en.lproj shell/zh-Hans.lproj "$APP/Contents/Resources/"
 cp shell/install-helper.sh shell/uninstall-helper.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/uninstall-helper.sh"
 cp LICENSE "$APP/Contents/Resources/LICENSE"   # 许可随 app 分发，不露在 DMG 窗口

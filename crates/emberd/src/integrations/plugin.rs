@@ -1,4 +1,5 @@
 //! Antigravity discovers a native plugin directory with a root manifest and hooks.json.
+use crate::ui_language;
 use super::{ANTIGRAVITY, Action, handler, read_file, write_atomic};
 use serde_json::{Value, json};
 use std::{fs, io, os::unix::fs::DirBuilderExt, path::Path};
@@ -53,7 +54,7 @@ pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
     let definitions = definitions();
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => (),
-        Ok(_) => return Err(io::Error::other("插件路径不是普通目录")),
+        Ok(_) => return Err(io::Error::other(ui_language::text("The plugin path is not a regular directory", "插件路径不是普通目录"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if action == Action::Install {
                 publish_new(path, &definitions)?;
@@ -71,8 +72,7 @@ pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
         if let Some(text) = &source {
             let observed: Value = serde_json::from_str(text)?;
             if observed != *expected {
-                return Err(io::Error::other(format!(
-                    "{name} 已被手工修改或属于其他插件，请检查配置"
+                return Err(io::Error::other(ui_language::message!("{name} was edited or belongs to another plugin. Check the configuration.", "{name} 已被手工修改或属于其他插件，请检查配置"
                 )));
             }
         }
@@ -81,7 +81,7 @@ pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
     let found = existing.iter().flatten().count();
     if found == 0 {
         if action == Action::Install {
-            return Err(io::Error::other("已有同名目录，无法确认归属"));
+            return Err(io::Error::other(ui_language::text("A directory with this name already exists and its owner could not be verified", "已有同名目录，无法确认归属")));
         }
         return Ok(0);
     }
@@ -101,7 +101,7 @@ pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
                 if let Some(before) = source {
                     let file = path.join(name);
                     if read_file(&file)?.as_ref() != Some(before) {
-                        return Err(io::Error::other("插件文件已更改，请重试"));
+                        return Err(io::Error::other(ui_language::text("The plugin file changed. Try again.", "插件文件已更改，请重试")));
                     }
                     fs::remove_file(file)?;
                 }

@@ -1,4 +1,5 @@
 //! ember CLI：薄命令层（求值全在 engine）。协议知识只在 proto/Rust 一处。
+use emberd::ui_language;
 use chrono::Utc;
 use ember_proto::{codec, lease_io, paths, LeaseRecord, LeaseState, Request, Response};
 use std::io::{BufRead, BufReader, Write};
@@ -70,7 +71,7 @@ fn cmd_status(args: &[String]) {
         return;
     }
     if args.iter().any(|arg| arg == "--live") {
-        fail("无法获取实时状态，请确认 Ember 后台服务正在运行。");
+        fail(ui_language::text("Live status is unavailable. Check that the Ember background service is running.", "无法获取实时状态，请确认 Ember 后台服务正在运行。"));
     }
     // daemon 不在：回退读快照（标 stale）
     match std::fs::read_to_string(paths::state_path()) {
@@ -207,8 +208,13 @@ fn cmd_mode(args: &[String]) {
     };
     match rpc(&req) {
         Some(Response::Ok) => println!("{message}"),
+        Some(Response::Err { code, message }) if ui_language::english_ui() => match code.as_str() {
+            "timeout" => fail("The background service timed out."),
+            "bad_request" => fail("The background service could not read the request."),
+            _ => fail(message),
+        },
         Some(Response::Err { message, .. }) => fail(message),
-        _ => fail("模式切换未获确认，请检查 Ember 后台服务。"),
+        _ => fail(ui_language::text("The background service did not confirm the mode change. Check that it is running.", "模式切换未获确认，请检查 Ember 后台服务。")),
     }
 }
 

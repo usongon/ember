@@ -25,9 +25,9 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item = status
         guard let button = status.button else { return }
-        button.setAccessibilityLabel("Ember")
+        button.setAccessibilityLabel(L("Ember menu bar"))
         let release = Bundle.main.object(forInfoDictionaryKey: "EmberReleaseName") as? String
-        button.toolTip = release.map { "Ember " + $0 } ?? "Ember"
+        button.toolTip = release.map { L("Ember %@", $0) } ?? "Ember"
         button.target = self
         button.action = #selector(statusClicked(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -50,7 +50,7 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
     private func updateIcon() {
         guard let button = item?.button, iconName != model.icon else { return }
         iconName = model.icon
-        let image = NSImage(systemSymbolName: model.icon, accessibilityDescription: "Ember")
+        let image = NSImage(systemSymbolName: model.icon, accessibilityDescription: L("Ember menu bar"))
         image?.isTemplate = true
         button.image = image
     }
@@ -123,15 +123,15 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
     }
 
     private func settingsItem() -> NSMenuItem {
-        let command = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        let command = NSMenuItem(title: L("Settings…"), action: #selector(openSettings), keyEquivalent: ",")
         command.target = self
         return command
     }
 
     private func quitItem() -> NSMenuItem {
-        let command = NSMenuItem(title: "退出菜单栏", action: #selector(quitMenuBar), keyEquivalent: "q")
+        let command = NSMenuItem(title: L("Quit Menu Bar"), action: #selector(quitMenuBar), keyEquivalent: "q")
         command.target = self
-        command.toolTip = "后台服务将继续运行"
+        command.toolTip = L("The background service will keep running.")
         return command
     }
 
@@ -144,7 +144,7 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
         }
         let host = NSHostingController(rootView: SettingsView(model: model))
         let window = NSWindow(contentViewController: host)
-        window.title = "Ember 设置"
+        window.title = L("Ember Settings")
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -177,12 +177,12 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
         main.addItem(withTitle: "Ember", action: nil, keyEquivalent: "").submenu = appMenu
 
         // Provide the standard responder-chain shortcuts for the settings text fields.
-        let edit = NSMenu(title: "编辑")
-        for (title, action, key) in [("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"),
-                                     ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
+        let edit = NSMenu(title: L("Edit"))
+        for (title, action, key) in [(L("Undo"), "undo:", "z"), (L("Redo"), "redo:", "Z"), (L("Cut"), "cut:", "x"),
+                                     (L("Copy"), "copy:", "c"), (L("Paste"), "paste:", "v"), (L("Select All"), "selectAll:", "a")] {
             edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
-        main.addItem(withTitle: "编辑", action: nil, keyEquivalent: "").submenu = edit
+        main.addItem(withTitle: L("Edit"), action: nil, keyEquivalent: "").submenu = edit
         NSApp.mainMenu = main
     }
 }

@@ -1,4 +1,5 @@
 //! Codex and Qoder both accept an object of events under the top-level "hooks" key.
+use crate::ui_language;
 use super::{Action, MARKER, handler, read_file, write_atomic};
 use serde::{
     Deserialize, Deserializer,
@@ -23,7 +24,7 @@ impl<'de> Deserialize<'de> for Fields {
                 let mut fields = Fields::default();
                 while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
                     if fields.get(&key).is_some() {
-                        return Err(de::Error::custom(format!("重复的键 {key}")));
+                        return Err(de::Error::custom(ui_language::message!("duplicate key {key}", "重复的键 {key}")));
                     }
                     fields.0.push((key, value));
                 }
@@ -74,7 +75,7 @@ fn owned_group(raw: &RawValue, event: &str, expected: &Value) -> io::Result<bool
     let group: Fields = serde_json::from_str(raw.get())?;
     let entries = group
         .get("hooks")
-        .ok_or_else(|| io::Error::other(format!("{event} 缺少 hooks 数组")))?;
+        .ok_or_else(|| io::Error::other(ui_language::message!("Missing hooks array in {event}", "{event} 缺少 hooks 数组")))?;
     let entries: Vec<Fields> = serde_json::from_str(entries.get())?;
     let marked = entries.iter().any(|entry| {
         entry
@@ -88,8 +89,7 @@ fn owned_group(raw: &RawValue, event: &str, expected: &Value) -> io::Result<bool
     if serde_json::from_str::<Value>(raw.get())? == *expected {
         return Ok(true);
     }
-    Err(io::Error::other(format!(
-        "{event} 中的 Ember hook 已被手工修改，请检查配置"
+    Err(io::Error::other(ui_language::message!("The Ember hook for {event} has been edited. Check the configuration.", "{event} 中的 Ember hook 已被手工修改，请检查配置"
     )))
 }
 
