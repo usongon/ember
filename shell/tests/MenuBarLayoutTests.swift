@@ -3,23 +3,23 @@ import SwiftUI
 
 // Stand in for the installer so this process cannot touch the installed services.
 enum EmberService {
-    enum State { case absent, current, needsUpdate, needsRepair }
+    enum State { case absent, current, reconnecting, needsUpdate, needsRepair }
     enum Failure: Error { case cancelled }
     static func install() throws { throw Failure.cancelled }
     static func uninstall() throws { throw Failure.cancelled }
     static func inspect() -> State {
-        setFixture("grace")
+        setFixture("grace", connected: false)
         Task { @MainActor in await MenuBarLayoutTests().run() }
-        return .current
+        return .reconnecting
     }
 }
 
-private func setFixture(_ status: String, agents: Int = 0) {
+private func setFixture(_ status: String, agents: Int = 0, connected: Bool = true) {
     let rows: [[String: Any]] = (0..<agents).map { ["name": "Tool \($0)", "sessions": 1] }
     let snapshot: [String: Any] = [
         "status": status, "hold": status != "idle", "idle_protected": status != "idle",
-        "manual": "auto", "agents": rows, "desired_disablesleep": false, "daemon_version": "0.0.1",
-        "helper": ["connected": true, "version": "0.0.1", "actual": false] as [String: Any],
+        "manual": "auto", "agents": rows, "desired_disablesleep": false, "daemon_version": "0.0.1", "daemon_build": 7,
+        "helper": ["connected": connected, "version": "0.0.1", "build": 7, "actual": false] as [String: Any],
         "battery": ["present": false]
     ]
     let file = Bundle.main.resourceURL!.appendingPathComponent("status.json")
@@ -27,9 +27,9 @@ private func setFixture(_ status: String, agents: Int = 0) {
 }
 
 private final class ClickProbe: NSView {
-    private(set) var receivedClick = false
+    private(set) var clicks = 0
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { receivedClick = true }
+    override func mouseDown(with event: NSEvent) { clicks += 1 }
 }
 
 @MainActor private final class MenuBarLayoutTests: NSObject {
@@ -73,6 +73,16 @@ private final class ClickProbe: NSView {
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
             NSApp.postEvent(event, atStart: false)
         }
+    }
+
+    private func globalMouseDown(at point: NSPoint) -> NSEvent {
+        // Invoke the global monitor's handler without posting a click to another application.
+        let quartzPoint = CGPoint(x: point.x, y: NSScreen.screens[0].frame.maxY - point.y)
+        let cgEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                              mouseCursorPosition: quartzPoint, mouseButton: .left)!
+        let event = NSEvent(cgEvent: cgEvent)!
+        require(event.window == nil, "expected a mouse-down without a local window")
+        return event
     }
 
     @objc private func panelShown(_ note: Notification) { popover = note.object as? NSPopover }
@@ -152,7 +162,9 @@ private final class ClickProbe: NSView {
         let host = popover!.contentViewController as! NSHostingController<MenuPanel>
         let model = host.rootView.model
         checkLayout("waiting for refresh")
-        await wait(for: "initial grace") { model.live?.status == "grace" }
+        await wait(for: "daemon still waiting for its helper") { model.service == .reconnecting && model.live?.helper.connected == false }
+        setFixture("grace")
+        await wait(for: "helper reconnects during normal refresh") { model.ready && model.live?.status == "grace" }
         try? await Task.sleep(nanoseconds: 80_000_000)
         checkLayout("opening into grace")
         for (status, count) in [("holding", 6), ("idle", 0), ("grace", 0), ("holding", 2)] {
@@ -190,11 +202,6 @@ private final class ClickProbe: NSView {
         await wait(for: "panel to receive inside click") { insideMouseUp }
         NSEvent.removeMonitor(probe)
         require(popover!.isShown, "a click inside the panel closed it")
-        click()
-        await wait(for: "second icon click to dismiss") { !self.popover!.isShown }
-        click()
-        await wait(for: "icon to reopen after toggling") { self.popover!.isShown }
-
         // This panel accepts clicks without taking focus, just like other menu bar utilities.
         let outside = NSPanel(contentRect: NSRect(x: 40, y: 80, width: 100, height: 50),
                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -203,10 +210,39 @@ private final class ClickProbe: NSView {
         let destination = ClickProbe(frame: outside.contentView!.bounds)
         outside.contentView = destination
         outside.orderFrontRegardless()
+
+        // A menu-bar press can be observed before AppKit forwards the gesture to the status item.
+        // Deliver it through a different window at the icon's actual screen position.
+        let icon = button!, iconScreen = icon.window!.convertToScreen(icon.convert(icon.bounds, to: nil))
+        let iconCenter = NSPoint(x: iconScreen.midX, y: iconScreen.midY)
+        let delegate = NSApp.delegate as! EmberMenuBar
+        delegate.dismissForOutsideClick(globalMouseDown(at: iconCenter))
+        require(popover!.isShown, "global mouse-down over the icon closed the panel before its action")
+        let forwarded = NSEvent.mouseEvent(with: .leftMouseDown, location: outside.convertPoint(fromScreen: iconCenter),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: outside.windowNumber,
+            context: nil, eventNumber: 2, clickCount: 1, pressure: 1)!
+        NSApp.postEvent(forwarded, atStart: false)
+        click()
+        await wait(for: "second icon click to dismiss") { !self.popover!.isShown }
+        click()
+        await wait(for: "third icon click to reopen") { self.popover!.isShown }
+
+        let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panelView.window!.windowNumber,
+            context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+        NSApp.postEvent(escape, atStart: false)
+        await wait(for: "Escape to dismiss") { !self.popover!.isShown }
+        click()
+        await wait(for: "panel before outside click") { self.popover!.isShown }
+        let previousClicks = destination.clicks
         click(in: destination)
         await wait(for: "outside click to dismiss and reach its target") {
-            !self.popover!.isShown && destination.receivedClick
+            !self.popover!.isShown && destination.clicks == previousClicks + 1
         }
+        click()
+        await wait(for: "panel before global outside click") { self.popover!.isShown }
+        delegate.dismissForOutsideClick(globalMouseDown(at: NSPoint(x: outside.frame.midX, y: outside.frame.midY)))
+        await wait(for: "global outside click to dismiss") { !self.popover!.isShown }
         outside.close()
         click()
         await wait(for: "panel before opening settings") { self.popover!.isShown }

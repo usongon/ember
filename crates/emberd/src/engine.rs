@@ -1,4 +1,4 @@
-//! 反应式纯函数求值（R1：非状态机）。时序记忆仅三量：grace 截止、守卫 latch、prev_working。
+//! Evaluate evidence, user overrides, and latched battery/thermal protection.
 use crate::evidence::SourceReport;
 use ember_proto::{BatteryStatus, BlockedReason, ManualMode, Reason, Status};
 use std::time::{Duration, Instant};
@@ -16,12 +16,22 @@ pub struct Inputs {
     pub evidence: Vec<SourceReport>,
     pub manual: ManualMode,
     pub battery: BatteryStatus,
+    pub lid_closed: Option<bool>,
+    pub hot: bool,
+}
+
+impl Inputs {
+    pub fn on_closed_battery(&self) -> bool {
+        self.lid_closed == Some(true) && !self.battery.stale
+            && self.battery.present == Some(true) && self.battery.charging == Some(false)
+    }
 }
 
 #[derive(Default)]
 pub struct Memory {
     pub grace_until: Option<Instant>,
     pub guard_latched: bool,
+    thermal_latched: bool,
     pub prev_working: Vec<String>,
 }
 
@@ -54,7 +64,14 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
             _ => {}
         }
     }
-    let blocked = if !p.config_usable {
+    if inputs.lid_closed == Some(false) || (!battery.stale && battery.charging == Some(true)) {
+        mem.thermal_latched = false;
+    } else if inputs.on_closed_battery() && inputs.hot {
+        mem.thermal_latched = true;
+    }
+    let blocked = if mem.thermal_latched {
+        Some(BlockedReason::Thermal)
+    } else if !p.config_usable {
         Some(BlockedReason::InvalidConfig)
     } else if mem.guard_latched {
         Some(BlockedReason::LowBattery)
@@ -114,7 +131,12 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
             mem.grace_until = None;
             return idle(warnings);
         }
-        mem.grace_until = mem.grace_until.or_else(|| now.checked_add(p.grace));
+        let grace = if inputs.on_closed_battery() { p.grace.min(Duration::from_secs(60)) } else { p.grace };
+        let deadline = now.checked_add(grace);
+        mem.grace_until = match (mem.grace_until, deadline) {
+            (Some(existing), Some(limit)) => Some(existing.min(limit)),
+            (existing, limit) => existing.or(limit),
+        };
         if mem.grace_until.is_some_and(|until| now >= until) {
             mem.prev_working.clear();
             mem.grace_until = None;
@@ -135,7 +157,25 @@ mod tests {
         SourceReport { source_id: id.into(), working, explicit_end, reasons: if working { vec![Reason { source: id.into(), tool: "t".into(), task: "k".into(), detail: String::new() }] } else { vec![] }, warnings: vec![], agents: vec![] }
     }
     fn inputs(evidence: Vec<SourceReport>, manual: ManualMode, battery: BatteryStatus) -> Inputs {
-        Inputs { evidence, manual, battery }
+        Inputs { evidence, manual, battery, lid_closed: None, hot: false }
+    }
+
+    #[test]
+    fn thermal_veto_survives_unknown_samples_and_quiet_wakes() {
+        let mut input = inputs(vec![report("lease", true, false)], ManualMode::On, bat(44, false));
+        input.lid_closed = Some(true);
+        input.hot = true;
+        let mut memory = Memory::default();
+        let now = Instant::now();
+        for lid in [Some(true), Some(true), None] {
+            input.lid_closed = lid;
+            let decision = evaluate(&input, &mut memory, now, &params());
+            assert_eq!(decision.blocked_reason, Some(BlockedReason::Thermal));
+            assert!(!decision.hold && !decision.desired_disablesleep);
+            input.hot = false;
+        }
+        input.lid_closed = Some(false);
+        assert!(evaluate(&input, &mut memory, now, &params()).hold);
     }
 
     #[test]

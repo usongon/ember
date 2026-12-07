@@ -30,7 +30,7 @@ Starting with 0.0.2.beta, Antigravity, Codex and Qoder can notify Ember directly
 - **Qoder** — Restart the IDE to load the changes. In the CLI, run `/hooks` from a trusted working directory to check.
 - **Antigravity** — Check that Ember is enabled under Customizations → Installed. Antigravity reports whether background tasks are still running after a reply.
 
-Click **移除接入** to remove the integration. If the tool crashes or stops sending events, its last event expires after 15 minutes by default. Ember continues to check conversation logs. For a long, silent job, choose **保持唤醒 1 小时** for one hour or **持续保持唤醒** until you switch back to Automatic.
+Click **移除接入** to remove the integration. If the tool crashes or stops sending events, its last event expires after 15 minutes by default. Ember continues to check conversation logs. On battery with the lid closed, Automatic uses session activity or lease renewals from the last five minutes, or a configured CPU rule that still meets its threshold. The grace period after activity disappears is capped at one minute. For a long, silent job, choose **保持唤醒 1 小时** for one hour or **持续保持唤醒** until you switch back to Automatic.
 
 ## Running with the lid closed
 
@@ -38,7 +38,9 @@ On a MacBook, right-click the menu bar icon and choose **设置…** (Settings).
 
 ![MacBook settings for running on battery, keeping jobs going with the lid closed, and choosing a low-battery cutoff](assets/screenshots/settings.png)
 
-If you only want Ember to keep your Mac awake while it’s plugged in, turn off **使用电池时也保持唤醒**. On battery power, Ember lets the Mac sleep when the charge drops below your cutoff (20% by default). This also applies to manual modes.
+If you only want Ember to keep your Mac awake while it’s plugged in, turn off **使用电池时也保持唤醒**. On battery power, Ember lets the Mac sleep when the charge drops below your cutoff (20% by default). This also applies to manual modes. If macOS reports serious thermal pressure while the lid is closed on battery, Ember releases its hold until you open the lid or connect power.
+
+When the last reason to stay awake ends, Ember verifies that its lid protection was released. If the MacBook is still on battery with the lid closed and no external display connected, Ember requests system sleep once.
 
 ## Updating and quitting
 

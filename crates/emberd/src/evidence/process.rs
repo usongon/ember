@@ -104,8 +104,15 @@ impl ProcessSource {
 
 impl EvidenceSource for ProcessSource {
     fn evaluate(&mut self, _now: chrono::DateTime<chrono::Utc>) -> SourceReport {
+        self.evaluate_rules(false)
+    }
+}
+
+impl ProcessSource {
+    pub fn evaluate_rules(&self, require_progress: bool) -> SourceReport {
+        let mut rules = self.rules.iter().filter(|r| !require_progress || r.mode == Mode::Cpu).peekable();
         // 节能：无规则不 spawn ps。
-        if self.rules.is_empty() {
+        if rules.peek().is_none() {
             return SourceReport { source_id: "process".into(), working: false, explicit_end: false, reasons: vec![], warnings: vec![], agents: vec![] };
         }
         // 故障隔离：ps 失败 → Unknown + warning，不杀求值。
@@ -117,7 +124,7 @@ impl EvidenceSource for ProcessSource {
         };
         let mut working = false;
         let mut reasons = vec![];
-        for r in &self.rules {
+        for r in rules {
             let (w, detail) = match_rule(&entries, r);
             if w {
                 working = true;

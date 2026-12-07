@@ -4,14 +4,14 @@ use chrono::{DateTime, TimeZone, Utc};
 use ember_proto::*;
 use emberd::config::{self, Config};
 use emberd::engine::{self, Inputs, Memory, Params};
-use emberd::evidence::{file::FileSource, lease::LeaseSource, process::ProcessSource, EvidenceSource};
+use emberd::evidence::{file::FileSource, lease::LeaseSource, process::ProcessSource};
 use emberd::ipc::{self, EngineMsg};
-use emberd::power::{battery, caffeinate::CaffeinateGuard, helper_link};
+use emberd::power::{battery, helper_link, idle::IdleAssertion, native};
 use emberd::snapshot;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 struct Sources {
@@ -21,20 +21,22 @@ struct Sources {
 }
 
 impl Sources {
-    fn evaluate(&mut self, cfg: &Config, runtime: &Path, now: DateTime<Utc>) -> Vec<emberd::evidence::SourceReport> {
+    fn evaluate(&mut self, cfg: &Config, runtime: &Path, now: DateTime<Utc>, closed_battery: bool) -> Vec<emberd::evidence::SourceReport> {
         let mut events = emberd::hooks::read_valid(runtime, now, cfg.lease_default_ttl_secs);
         events.retain(|e| !cfg.disabled_presets.contains(&e.tool));
-        vec![self.process.evaluate(now), self.files.evaluate_with_events(now, &events), self.leases.evaluate(now)]
+        let cutoff = closed_battery.then(|| now - chrono::Duration::minutes(5));
+        vec![self.process.evaluate_rules(closed_battery), self.files.evaluate_with_cutoff(now, &events, cutoff),
+             self.leases.evaluate_with_cutoff(now, cutoff)]
     }
 }
 
-fn build_sources(cfg: &Config, leases_dir: &Path) -> Sources {
+fn build_sources(cfg: &Config, leases_dir: &Path, changed: Arc<dyn Fn(bool) + Send + Sync>) -> Sources {
     // 内置预设（默认启用）+ 用户自定义 file 规则 additive 合并
     let mut file_rules = emberd::presets::builtin_file_rules(&cfg.disabled_presets, cfg.preset_freshness_secs);
     file_rules.extend(cfg.file_rules.clone());
     Sources {
         process: ProcessSource::new(cfg.process_rules.clone()),
-        files: FileSource::new(file_rules),
+        files: FileSource::watching_with_callback(file_rules, move |checked| changed(checked)),
         leases: LeaseSource::new(leases_dir.to_path_buf()),
     }
 }
@@ -49,7 +51,8 @@ fn notify(msg: &str) {
 fn idle_snapshot() -> StateSnapshot {
     StateSnapshot {
         tick_at: Utc::now(), status: Status::Idle, hold: false, reasons: vec![], agents: vec![],
-        daemon_version: env!("CARGO_PKG_VERSION").into(), idle_protected: None, blocked_reason: None, battery_threshold: None,
+        daemon_version: env!("CARGO_PKG_VERSION").into(), daemon_build: Some(ember_proto::BACKEND_BUILD),
+        idle_protected: None, blocked_reason: None, battery_threshold: None,
         manual: ManualMode::Auto, manual_until: None, battery: BatteryStatus::unknown(),
         grace_until: None, desired_disablesleep: false,
         helper: HelperStatus::default(), warnings: vec![],
@@ -58,15 +61,76 @@ fn idle_snapshot() -> StateSnapshot {
 fn assertions_list() -> Vec<String> {
     pmset::output(&["-g", "assertions"])
         .map(|o| String::from_utf8_lossy(&o.stdout).lines()
-            .filter(|l| l.contains("caffeinate") || l.contains("ember"))
+            .filter(|l| l.contains("emberd") || l.contains("Ember"))
             .map(|l| l.trim().to_string()).collect())
         .unwrap_or_default()
 }
 
 fn system_sleep_disabled() -> Option<bool> {
-    let out = pmset::output(&["-g"]).ok()?;
-    if !out.status.success() { return None; }
-    sleep_disabled(&String::from_utf8_lossy(&out.stdout))
+    native::system_sleep_disabled().or_else(|| {
+        // The native settings dictionary is optional on older macOS releases.
+        let out = pmset::output(&["-g"]).ok()?;
+        out.status.success().then(|| sleep_disabled(&String::from_utf8_lossy(&out.stdout))).flatten()
+    })
+}
+
+fn closed_on_battery_now() -> bool {
+    battery::read().is_ok_and(|b| !b.stale && b.present == Some(true) && b.charging == Some(false))
+        && native::lid_closed() == Some(true)
+}
+
+fn can_release_without_activity(manual: ManualMode, blocked: Option<BlockedReason>) -> bool {
+    manual == ManualMode::Off || matches!(blocked,
+        Some(BlockedReason::Thermal | BlockedReason::LowBattery | BlockedReason::BatteryPolicy))
+}
+
+fn automatic_sleep_allowed(blocked: Option<BlockedReason>, working: bool) -> bool {
+    blocked.is_none() && !working
+}
+
+/// The release ACK is asynchronous. Drain queued control events before acting on it.
+#[derive(Default, PartialEq, Eq)]
+enum LidSleep {
+    #[default]
+    Idle,
+    WaitingForRelease(u64),
+    Confirmed { wake: u64, check_at: Option<Instant> },
+}
+impl LidSleep {
+    fn update(&mut self, wake: Option<u64>, ending: bool, released: bool, now: Instant) {
+        let Some(wake) = wake else { *self = Self::Idle; return };
+        if ending { *self = Self::WaitingForRelease(wake); }
+        match *self {
+            Self::WaitingForRelease(previous) | Self::Confirmed { wake: previous, .. } if previous != wake => {
+                *self = Self::Idle; // macOS already slept and woke during this handoff.
+            }
+            Self::WaitingForRelease(_) if released => {
+                *self = Self::Confirmed { wake, check_at: Some(now) };
+            }
+            _ => {}
+        }
+    }
+
+    fn check_at(&self) -> Option<Instant> {
+        match self { Self::Confirmed { check_at, .. } => *check_at, _ => None }
+    }
+
+    fn recheck_now(&mut self, now: Instant) {
+        if let Self::Confirmed { check_at, .. } = self { *check_at = Some(now); }
+    }
+
+    fn finish_check(&mut self, verified: bool) -> bool {
+        let Self::Confirmed { check_at, .. } = self else { return false };
+        if verified {
+            *self = Self::Idle;
+            true
+        } else {
+            // Wait for the worker's completion or a new control/power event.
+            // A slow, still-valid scan must not lose the one release opportunity.
+            *check_at = None;
+            false
+        }
+    }
 }
 
 struct ManualControl {
@@ -112,30 +176,47 @@ fn main() {
     let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path).expect("绑定 socket 失败");
     let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let files_queued = Arc::new(AtomicBool::new(false));
+    let files_changed: Arc<dyn Fn(bool) + Send + Sync> = {
+        let tx = tx.clone();
+        let flag = Arc::clone(&files_queued);
+        Arc::new(move |checked| {
+            if checked {
+                let _ = tx.send(EngineMsg::FilesChecked);
+            } else if !flag.swap(true, Ordering::AcqRel) {
+                let _ = tx.send(EngineMsg::FilesChanged);
+            }
+        })
+    };
+    let power_tx = tx.clone();
+    let power_watch = native::watch_changes(move || { let _ = power_tx.send(EngineMsg::PowerChanged); });
+    if let Err(e) = &power_watch { eprintln!("[power] 电源通知不可用，使用定时读取：{e}"); }
     std::thread::spawn(move || ipc::serve(listener, tx));
 
-    let mut sources = build_sources(&cfg, &leases_dir);
+    let mut sources = build_sources(&cfg, &leases_dir, files_changed.clone());
     let mut sig = rules_sig(&cfg);
     let mut mem = Memory::default();
     let mut manual = ManualControl { mode: ManualMode::Auto, until: None };
-    let mut caf = CaffeinateGuard::new();
+    let mut assertion = IdleAssertion::default();
+    let mut lid_sleep = LidSleep::Idle;
     let mut helper = helper_link::HelperLink::default();
     let mut current_snap = idle_snapshot();
     let mut last_snap_json = String::new();
     let snap_path = paths::state_path();
-    let mut inputs = Inputs { evidence: vec![], manual: manual.mode, battery: BatteryStatus::unknown() };
+    let mut inputs = Inputs { evidence: vec![], manual: manual.mode, battery: BatteryStatus::unknown(), lid_closed: None, hot: false };
     let mut bat_warning = None;
-    let mut caffeinate_error = None;
-    let mut next_spawn = Instant::now();
+    let mut assertion_error = None;
+    let mut next_assertion_attempt = Instant::now();
     let mut next_tick = Some(Instant::now());
     let mut next_battery = Instant::now();
     let mut last_probe = None;
     let self_pid = std::process::id();
+    let mut buffered = None;
 
     eprintln!("emberd 启动：dir={} pid={self_pid}", dir.display());
     loop {
         let now = Instant::now();
-        let wake = [Some(next_battery), next_tick, helper.deadline(), mem.grace_until]
+        let wake = [Some(next_battery), next_tick, helper.deadline(), mem.grace_until, lid_sleep.check_at()]
             .into_iter().flatten().min().unwrap();
         let mut timeout = wake.saturating_duration_since(now);
         if let Some(until) = manual.until {
@@ -143,33 +224,61 @@ fn main() {
         }
         let mut request = None;
         let mut kick = false;
-        match rx.recv_timeout(timeout) {
+        let mut released = false;
+        let mut power_changed = false;
+        let mut queue_empty = false;
+        let mut barrier_wake = false;
+        match buffered.take().map(Ok).unwrap_or_else(|| rx.recv_timeout(timeout)) {
+            Ok(EngineMsg::PowerChanged) => power_changed = true,
+            Ok(EngineMsg::FilesChecked) => barrier_wake = true,
+            Ok(EngineMsg::FilesChanged) => {
+                files_queued.store(false, Ordering::Release);
+                kick = true;
+            }
             Ok(EngineMsg::Request { req, reply }) => {
                 manual.set(&req, Utc::now());
                 kick = matches!(req, Request::Kick);
                 request = Some((req, reply));
             }
-            Ok(EngineMsg::HelperHello { generation, version, writer }) => helper.connect(generation, version, writer),
+            Ok(EngineMsg::HelperHello { generation, version, build, writer }) => {
+                lid_sleep = LidSleep::Idle;
+                helper.connect(generation, version, build, writer);
+            }
             Ok(EngineMsg::HelperAck { generation, actual, error }) => {
-                // Older helpers acknowledged the requested value without a read-back.
-                let verified = if helper.status.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
-                    actual
-                } else {
-                    system_sleep_disabled()
-                };
-                helper.ack(generation, verified, error, Instant::now());
+                // A rebuild can have the same public version as an older helper.
+                // Verify the OS value before granting ownership or acting on a release.
+                let verified = actual.filter(|reported| system_sleep_disabled() == Some(*reported));
+                released = helper.ack(generation, verified, error, Instant::now());
             }
             Ok(EngineMsg::HelperEof { generation }) => helper.eof(generation),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => queue_empty = true,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
         let now = Instant::now();
         let utc = Utc::now();
+        if power_changed || kick || matches!(&request, Some((Request::On | Request::OnForHour | Request::Off | Request::Auto, _))) {
+            sources.files.reset_sleep_check();
+            lid_sleep.recheck_now(now);
+        }
+        if barrier_wake { lid_sleep.recheck_now(now); }
+        let previous_manual = inputs.manual;
         manual.expire(utc);
         inputs.manual = manual.mode;
         let tick_due = next_tick.is_some_and(|at| now >= at);
-        let sample_battery = now >= next_battery;
+        let final_check = (queue_empty || barrier_wake) && lid_sleep.check_at().is_some_and(|at| now >= at);
+        let sample_battery = power_changed || now >= next_battery || released || final_check;
+        let previous_closed = inputs.on_closed_battery();
+        if sample_battery {
+            bat_warning = battery::update(&mut inputs.battery, battery::read()).err()
+                .map(|e| format!("[power] 电源信息读取失败：{e}"));
+            inputs.lid_closed = if inputs.battery.present == Some(true) { native::lid_closed() } else { None };
+            inputs.hot = inputs.on_closed_battery() && native::thermal_state().is_hot();
+            next_battery = now + Duration::from_secs(10);
+        }
+        kick |= released || final_check || (sample_battery && inputs.on_closed_battery())
+            || inputs.on_closed_battery() != previous_closed
+            || inputs.manual != previous_manual;
         if tick_due || sample_battery || kick {
             let mut warnings = vec![];
             let changed = config::reload_if_changed(&cfg_path, &mut cfg, &mut cfg_mtime, &mut warnings);
@@ -184,18 +293,12 @@ fn main() {
         if tick_due || kick {
             let new_sig = rules_sig(&cfg);
             if new_sig != sig {
-                sources = build_sources(&cfg, &leases_dir);
+                sources = build_sources(&cfg, &leases_dir, files_changed.clone());
                 sig = new_sig;
             }
-            inputs.evidence = sources.evaluate(&cfg, &dir, utc);
+            inputs.evidence = sources.evaluate(&cfg, &dir, utc, inputs.on_closed_battery());
             next_tick = Instant::now().checked_add(Duration::from_secs(cfg.tick_secs.max(1)));
         }
-        if sample_battery {
-            bat_warning = battery::update(&mut inputs.battery, battery::read()).err()
-                .map(|e| format!("[power] 电源信息读取失败：{e}"));
-            next_battery = Instant::now() + Duration::from_secs(10);
-        }
-
         let params = Params {
             grace: Duration::from_secs(cfg.grace_secs),
             battery_threshold: cfg.battery_threshold,
@@ -212,27 +315,62 @@ fn main() {
         inputs.battery.veto = mem.guard_latched;
 
         let mut changed_idle = decision.hold != current_snap.hold;
-        if !decision.hold {
-            caf.kill();
-            caffeinate_error = None;
-            next_spawn = now;
-        } else if !caf.is_alive() && now >= next_spawn {
-            caffeinate_error = caf.spawn(self_pid).err().map(|e| format!("[power] {e}"));
-            next_spawn = now + Duration::from_secs(2);
+        if assertion.is_held() != decision.hold && (changed_idle || now >= next_assertion_attempt) {
+            let result = if decision.hold { assertion.acquire() } else { assertion.release() };
+            assertion_error = result.err().map(|e| e.to_string());
+            next_assertion_attempt = now + Duration::from_secs(2);
             changed_idle = true;
         }
-        // Live status rechecks the owned assertion and the system setting.
-        // Coalesce bursts of status requests and check for external drift on ticks.
         let live = matches!(&request, Some((Request::Status | Request::Doctor, _)));
         let probe_interval = Duration::from_secs(if live { 1 } else { 10 });
         let mut idle_protected = current_snap.idle_protected;
         if changed_idle || last_probe.is_none_or(|t| now.duration_since(t) >= probe_interval) {
-            idle_protected = caf.protected();
+            idle_protected = assertion.protected();
             if helper.status.connected { helper.observe(system_sleep_disabled()); }
             last_probe = Some(now);
         }
         let desired = decision.desired_disablesleep;
+        let ending = current_snap.desired_disablesleep && !desired;
+        if ending || lid_sleep != LidSleep::Idle {
+            // The lid or power source may have changed since the last periodic sample.
+            let working = inputs.evidence.iter().any(|source| source.working);
+            let clear_to_sleep = can_release_without_activity(inputs.manual, decision.blocked_reason)
+                || automatic_sleep_allowed(decision.blocked_reason, working);
+            let eligible = clear_to_sleep && !decision.hold && !assertion.is_held() && helper.status.connected
+                && closed_on_battery_now() && (!ending || native::external_display_connected() != Some(true));
+            let wake = if eligible { native::last_wake() } else { None };
+            lid_sleep.update(wake, ending, released, now);
+        }
         helper.sync(desired, now);
+        if final_check && lid_sleep.check_at().is_some() {
+            let hardware_allows = native::external_display_connected() == Some(false)
+                && system_sleep_disabled() == Some(false) && closed_on_battery_now();
+            if !hardware_allows || !helper.status.connected {
+                lid_sleep = LidSleep::Idle;
+            } else {
+                // These explicit policies release even a visibly active task.
+                let policy_release = can_release_without_activity(inputs.manual, decision.blocked_reason);
+                let files_checked = !policy_release && sources.files.refresh_for_sleep();
+                // A mode change or hook can arrive during the final evidence and hardware reads.
+                buffered = rx.try_recv().ok();
+                let current = buffered.is_none() && (policy_release || (files_checked && sources.files.ready()));
+                // A completed check cannot be reused after deferring this release attempt.
+                let incomplete = !policy_release && sources.files.sleep_check_failed();
+                if lid_sleep.finish_check(current) {
+                    match native::request_sleep() {
+                        Ok(()) => eprintln!("[power] 合盖保护已释放，已请求系统休眠"),
+                        Err(e) => eprintln!("[power] 系统休眠请求失败：{e}"),
+                    }
+                } else if incomplete {
+                    lid_sleep = LidSleep::Idle;
+                    eprintln!("[power] 会话目录读取不完整，已释放保护并交由 macOS 休眠");
+                } else if files_checked || buffered.is_some() {
+                    sources.files.reset_sleep_check();
+                    lid_sleep.recheck_now(Instant::now());
+                }
+            }
+        }
+        if lid_sleep == LidSleep::Idle { sources.files.reset_sleep_check(); }
 
         let grace_until = decision.grace_until.and_then(|g| {
             let remaining = chrono::Duration::from_std(g.saturating_duration_since(now)).ok()?;
@@ -240,7 +378,7 @@ fn main() {
             Utc.timestamp_opt(end.timestamp(), 0).single()
         });
         let mut warnings = decision.warnings;
-        warnings.extend([config_warning.clone(), bat_warning.clone(), caffeinate_error.clone()].into_iter().flatten());
+        warnings.extend([config_warning.clone(), bat_warning.clone(), assertion_error.clone()].into_iter().flatten());
         if let Some(err) = &helper.status.last_error {
             warnings.push(format!("[helper] {err}"));
         } else if desired && !helper.status.connected {
@@ -257,7 +395,8 @@ fn main() {
         }
         current_snap = StateSnapshot {
             tick_at: utc, status: decision.status, hold: decision.hold, idle_protected,
-            daemon_version: env!("CARGO_PKG_VERSION").into(), blocked_reason: decision.blocked_reason,
+            daemon_version: env!("CARGO_PKG_VERSION").into(), daemon_build: Some(ember_proto::BACKEND_BUILD),
+            blocked_reason: decision.blocked_reason,
             battery_threshold: Some(cfg.battery_threshold),
             reasons: decision.reasons, agents, manual: manual.mode, manual_until: manual.until,
             battery: inputs.battery, grace_until, desired_disablesleep: desired,
@@ -272,19 +411,25 @@ fn main() {
                 Request::Doctor => {
                     let mut rules = emberd::presets::builtin_file_rules(&cfg.disabled_presets, cfg.preset_freshness_secs);
                     rules.extend(cfg.file_rules.clone());
-                    Response::Doctor(Diagnostics {
-                        helper: helper.status.clone(), desired_disablesleep: desired,
-                        assertions: assertions_list(), config_valid: config::load(&cfg_path).is_ok(),
-                        warnings: current_snap.warnings.clone(), leases: lease_io::read_all(&leases_dir),
-                        file_rules: emberd::evidence::file::rule_status(&rules, utc),
-                    })
+                    let snap = current_snap.clone();
+                    let (config, leases) = (cfg_path.clone(), leases_dir.clone());
+                    std::thread::spawn(move || {
+                        let diagnostics = Diagnostics {
+                            helper: snap.helper, desired_disablesleep: snap.desired_disablesleep,
+                            assertions: assertions_list(), config_valid: config::load(&config).is_ok(),
+                            warnings: snap.warnings, leases: lease_io::read_all(&leases),
+                            file_rules: emberd::evidence::file::rule_status(&rules, utc),
+                        };
+                        let _ = reply.send(Response::Doctor(diagnostics));
+                    });
+                    continue;
                 }
                 _ => Response::Ok,
             };
             let _ = reply.send(response);
         }
     }
-    caf.kill();
+    drop(assertion);
     // Closing the writer triggers the helper's verified sleep-restoration path.
     drop(helper);
     let _ = std::fs::remove_file(&sock_path);
@@ -293,6 +438,46 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unreadable_history_does_not_delay_an_explicit_release_or_thermal_protection() {
+        assert!(can_release_without_activity(ManualMode::Off, None));
+        assert!(can_release_without_activity(ManualMode::On, Some(BlockedReason::Thermal)));
+        assert!(can_release_without_activity(ManualMode::Auto, Some(BlockedReason::LowBattery)));
+        assert!(!can_release_without_activity(ManualMode::Auto, None));
+        assert!(!can_release_without_activity(ManualMode::Auto, Some(BlockedReason::BatteryUnknown)));
+    }
+
+    #[test]
+    fn automatic_sleep_needs_a_known_decision_and_no_remaining_work() {
+        assert!(automatic_sleep_allowed(None, false));
+        assert!(!automatic_sleep_allowed(None, true));
+        assert!(!automatic_sleep_allowed(Some(BlockedReason::InvalidConfig), false));
+        assert!(!automatic_sleep_allowed(Some(BlockedReason::BatteryUnknown), true));
+    }
+
+    #[test]
+    fn lid_sleep_requires_a_current_eligible_release_and_empty_request_queue() {
+        let mut sleep = LidSleep::Idle;
+        let t = Instant::now();
+        sleep.update(Some(0), false, true, t); // An idle startup ACK has no ownership.
+        assert!(!sleep.finish_check(true));
+        sleep.update(Some(0), true, false, t);
+        assert!(!sleep.finish_check(true));
+        sleep.update(None, false, true, t); // Open lid, AC, unknown reading or new work.
+        assert!(!sleep.finish_check(true));
+        sleep.update(Some(0), true, false, t);
+        sleep.update(Some(0), false, true, t);
+        assert!(!sleep.finish_check(false));
+        assert!(sleep.check_at().is_none()); // Worker wakes the engine when the check finishes.
+        sleep.update(Some(0), false, false, t + Duration::from_secs(15));
+        assert!(sleep.finish_check(true));
+        assert!(!sleep.finish_check(true));
+        sleep.update(Some(0), true, false, t);
+        sleep.update(Some(0), false, true, t);
+        sleep.update(Some(1), false, false, t); // Machine already slept and woke naturally.
+        assert!(!sleep.finish_check(true));
+    }
+
     #[test]
     fn one_hour_expires_to_auto_and_other_modes_cancel_it() {
         let now = Utc::now();

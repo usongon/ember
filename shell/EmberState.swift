@@ -66,6 +66,7 @@ struct LiveStatus: Decodable {
     struct Helper: Decodable {
         let connected: Bool
         let version: String?
+        let build: UInt32?
         let actual: Bool?
         let last_error: String?
     }
@@ -80,6 +81,7 @@ struct LiveStatus: Decodable {
     let desired_disablesleep: Bool
     let idle_protected: Bool?
     let daemon_version: String
+    let daemon_build: UInt32?
     let blocked_reason: String?
     let battery_threshold: Int?
     let manual_until: String?
@@ -104,6 +106,7 @@ struct LiveStatus: Decodable {
             return idle_protected == nil ? "正在确认唤醒保护" : "唤醒保护未生效"
         }
         switch (status, blocked_reason) {
+        case ("blocked", "thermal"): return "合盖时温度过高，已允许休眠"
         case ("blocked", "battery_policy"): return "使用电池，已允许休眠"
         case ("blocked", "battery_unknown"): return "无法确认电量，已允许休眠"
         case ("blocked", "invalid_config"): return "设置有误，已允许休眠"

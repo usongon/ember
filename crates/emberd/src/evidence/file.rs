@@ -2,12 +2,13 @@
 use crate::config::FileRule;
 use crate::evidence::{EvidenceSource, SourceReport};
 use crate::hooks::HookState;
+use super::history::{History, Rule};
 use super::transcript::{Format, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// 最小 glob 匹配：`*` 匹配非分隔符任意串，`**` 匹配含分隔符任意串。
 // shortcut: 手写 glob 避免 regex/glob 依赖, 复杂 pattern（? []）不支持, 需要时加 glob crate
@@ -37,7 +38,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     m(pattern.as_bytes(), text.as_bytes())
 }
 
-fn expand_home(p: &str) -> PathBuf {
+pub(super) fn expand_home(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home).join(rest);
@@ -47,55 +48,63 @@ fn expand_home(p: &str) -> PathBuf {
 }
 
 /// 取 glob 的静态前缀目录（首个通配符之前）。
-fn static_prefix(pattern: &Path) -> PathBuf {
+pub(super) fn static_prefix(pattern: &Path) -> PathBuf {
     let mut base = PathBuf::new();
     for comp in pattern.components() {
         let s = comp.as_os_str().to_string_lossy();
         if s.contains('*') { break; }
         base.push(comp.as_os_str());
     }
+    if base == pattern {
+        base.pop(); // An exact filename is a rule too.
+    }
     base
 }
 
-fn walk_files(base: &Path, pattern: &str, out: &mut Vec<PathBuf>) {
+pub(super) fn walk_files(base: &Path, pattern: &str, out: &mut Vec<PathBuf>) -> bool {
     let recursive = pattern.contains("**");
     let (name, tail) = pattern.split_once('/').unwrap_or((pattern, ""));
     let mut visit = |path: PathBuf, kind: std::fs::FileType| {
         if kind.is_dir() && (recursive || !tail.is_empty()) {
-            walk_files(&path, if recursive { "**" } else { tail }, out);
-        } else if kind.is_file() && (recursive || tail.is_empty()) {
+            return walk_files(&path, if recursive { "**" } else { tail }, out);
+        }
+        if kind.is_file() && (recursive || tail.is_empty()) {
             out.push(path);
         }
+        true
     };
     // 固定目录和文件直接查找；只在通配符所在层枚举，避免扫描用户的 scratch 仓库。
     if !recursive && !name.contains('*') {
-        if name.is_empty() || name == "." || name == ".." { return; }
+        if name.is_empty() || name == "." || name == ".." { return true; }
         let path = base.join(name);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            visit(path, meta.file_type());
-        }
-        return;
+        return match std::fs::symlink_metadata(&path) {
+            Ok(meta) => visit(path, meta.file_type()),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
     }
-    let Ok(entries) = std::fs::read_dir(base) else { return };
-    for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else { complete = false; continue };
         if !recursive && !glob_match(name, &entry.file_name().to_string_lossy()) { continue; }
-        if let Ok(kind) = entry.file_type() {
-            visit(entry.path(), kind);
+        match entry.file_type() {
+            Ok(kind) => complete &= visit(entry.path(), kind),
+            Err(e) => complete &= e.kind() == std::io::ErrorKind::NotFound,
         }
     }
+    complete
 }
 
 /// 会话计数降频间隔（秒）：working 每 tick 短路判定，计数低频全量，保节能。
 const COUNT_INTERVAL_SECS: i64 = 10;
 
-/// 从 glob 尾段提取扩展名（如 "*.jsonl" → ".jsonl"），walk 后先按扩展名剪枝再 stat。
-fn glob_ext(glob: &str) -> Option<String> {
-    let tail = glob.rsplit('/').next()?;
-    tail.strip_prefix("*.").map(|e| format!(".{e}"))
-}
-
 pub struct FileSource {
-    rules: Vec<FileRule>,
+    history: History,
+    evaluated_revision: Option<u64>,
+    unreadable_revision: Option<u64>,
     transcripts: Transcripts,
     cached_agents: Vec<(String, usize)>,
     previous_sessions: BTreeSet<(String, String)>,
@@ -107,7 +116,39 @@ pub struct FileSource {
 
 impl FileSource {
     pub fn new(rules: Vec<FileRule>) -> Self {
-        FileSource { rules, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), superseded: BTreeMap::new(), had_events: false, last_count_at: None }
+        Self::with_history(History::new(rules, None))
+    }
+
+    pub fn watching(rules: Vec<FileRule>) -> Self {
+        Self::watching_with_callback(rules, |_| {})
+    }
+
+    /// Wake the daemon after a publication (false) or an explicit sleep check (true).
+    pub fn watching_with_callback(rules: Vec<FileRule>, changed: impl Fn(bool) + Send + 'static) -> Self {
+        Self::with_history(History::new(rules, Some(Box::new(changed))))
+    }
+
+    fn with_history(history: History) -> Self {
+        Self { history, evaluated_revision: None, unreadable_revision: None, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), superseded: BTreeMap::new(), had_events: false, last_count_at: None }
+    }
+
+    pub fn reset_sleep_check(&mut self) { self.history.reset_sleep_check(); }
+
+    /// A completed check stays complete until reset. Evaluate and call ready()
+    /// afterward to reject updates racing the final decision.
+    pub fn refresh_for_sleep(&mut self) -> bool { self.history.refresh_for_sleep() }
+
+    pub fn sleep_check_failed(&self) -> bool {
+        match self.history.sleep_check_result() {
+            Some(false) => true,
+            Some(true) => self.unreadable_revision.is_some() && self.unreadable_revision == self.history.revision(),
+            None => false,
+        }
+    }
+
+    /// Whether the most recent evaluation included a complete, current file index.
+    pub fn ready(&self) -> bool {
+        self.evaluated_revision.is_some() && self.evaluated_revision == self.history.revision()
     }
 }
 
@@ -115,23 +156,9 @@ impl FileSource {
 pub fn rule_status(rules: &[FileRule], now: DateTime<Utc>) -> Vec<ember_proto::RuleStatus> {
     let now_sys: SystemTime = now.into();
     rules.iter().map(|rule| {
-        let full = expand_home(&rule.glob);
-        let base = static_prefix(&full);
-        let exists = base.exists();
-        let mut fresh = false;
-        if exists {
-            let pattern = full.strip_prefix(&base).unwrap_or(Path::new("")).to_string_lossy().to_string();
-            let mut files = vec![];
-            walk_files(&base, &pattern, &mut files);
-            let window = Duration::from_secs(rule.freshness_window_secs);
-            for f in files {
-                let rel = f.strip_prefix(&base).unwrap_or(&f).to_string_lossy().to_string();
-                if !glob_match(&pattern, &rel) { continue; }
-                if let Ok(m) = std::fs::metadata(&f).and_then(|m| m.modified()) {
-                    if now_sys.duration_since(m).map(|d| d <= window).unwrap_or(false) { fresh = true; break; }
-                }
-            }
-        }
+        let spec = Rule::new(rule);
+        let exists = spec.base.is_dir();
+        let fresh = spec.scan().fresh(now_sys, spec.window).next().is_some();
         ember_proto::RuleStatus { glob: rule.glob.clone(), base_exists: exists, fresh }
     }).collect()
 }
@@ -155,6 +182,10 @@ impl EvidenceSource for FileSource {
 
 impl FileSource {
     pub fn evaluate_with_events(&mut self, now: DateTime<Utc>, events: &[HookState]) -> SourceReport {
+        self.evaluate_with_cutoff(now, events, None)
+    }
+
+    pub fn evaluate_with_cutoff(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>) -> SourceReport {
         // Resolve evidence per conversation before counting chats or deciding to release sleep.
         let mut event_by_session = BTreeMap::new();
         for event in events {
@@ -171,73 +202,59 @@ impl FileSource {
         });
         let mut ended = BTreeSet::new();
         let now_sys: SystemTime = now.into();
-        let need_count = !event_by_session.is_empty() || self.had_events || self.cached_agents.is_empty() || self.last_count_at
+        let need_count = progress_since.is_some() || !event_by_session.is_empty() || self.had_events || self.cached_agents.is_empty() || self.last_count_at
             .map(|t| (now - t).num_seconds() >= COUNT_INTERVAL_SECS).unwrap_or(true);
         self.had_events = !event_by_session.is_empty();
         let mut sessions = BTreeSet::new();
         let mut recent = HashSet::new();
-        let mut older_codex_files = Vec::new();
-        let mut older_antigravity_files = Vec::new();
+        let mut renewed_hooks = BTreeSet::new();
         let mut reasons = vec![];
         let mut working = false;
-        for rule in &self.rules {
-            let full = expand_home(&rule.glob);
-            let base = static_prefix(&full);
-            if !base.exists() { continue; }
-            let pattern = full.strip_prefix(&base).unwrap_or(Path::new("")).to_string_lossy().to_string();
-            let ext = glob_ext(&rule.glob);
-            let format = Format::for_directory(&base);
-            let mut files = vec![];
-            walk_files(&base, &pattern, &mut files);
-            let window = Duration::from_secs(rule.freshness_window_secs);
-            for f in files {
-                // 扩展名剪枝：无关文件不 stat（节能）。
-                if let Some(e) = &ext { if !f.to_string_lossy().ends_with(e.as_str()) { continue; } }
-                let rel = f.strip_prefix(&base).unwrap_or(&f).to_string_lossy().to_string();
-                if !glob_match(&pattern, &rel) { continue; }
-                let Ok(meta) = std::fs::metadata(&f) else { continue };
-                let Ok(mtime) = meta.modified() else { continue };
-                if now_sys.duration_since(mtime).map(|d| d <= window).unwrap_or(false) {
-                    let name = agent_label(&f.display().to_string()).to_string();
-                    let mut parsed = None;
-                    if let Some(format) = format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
-                        if need_count { recent.insert(f.clone()); }
-                        let Some(log) = self.transcripts.inspect(format, &f, &meta, now) else { continue };
-                        // Without an identity a partially written log cannot be
-                        // reconciled with this tool's official session evidence.
-                        if log.id().is_none() && event_by_session.keys().any(|(label, _)| *label == name) { continue; }
-                        parsed = Some(log);
-                    }
-                    let session = parsed.and_then(|log| log.id()).map(str::to_owned).unwrap_or_else(|| f.to_string_lossy().into_owned());
-                    let key = (name, session);
-                    if let Some(event) = event_by_session.get(&(key.0.as_str(), key.1.as_str())) {
-                        if let Some(log) = parsed {
-                            if log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
-                            if !self.superseded.contains_key(&key) { continue; }
-                            if log.finished(event) { ended.insert(key); continue; }
-                        } else {
+        let index = self.history.read();
+        let revision = self.history.revision();
+        self.evaluated_revision = revision.filter(|_| index.iter().all(|i| i.complete));
+        self.unreadable_revision = None;
+        for (rule, files) in self.history.rules.iter().zip(index.iter()) {
+            let format = rule.format;
+            for (f, meta, mtime) in files.fresh(now_sys, rule.window) {
+                let has_progress = progress_since.is_none_or(|cutoff| mtime >= SystemTime::from(cutoff));
+                let name = agent_label(&f.display().to_string()).to_string();
+                let mut parsed = None;
+                if let Some(format) = format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
+                    if need_count { recent.insert(f.clone()); }
+                    let Some(log) = self.transcripts.inspect(format, f, meta, now) else {
+                        self.evaluated_revision = None;
+                        self.unreadable_revision = revision;
+                        continue;
+                    };
+                    // Without an identity a partially written log cannot be
+                    // reconciled with this tool's official session evidence.
+                    if log.id().is_none() && event_by_session.keys().any(|(label, _)| *label == name) { continue; }
+                    parsed = Some(log);
+                }
+                let session = parsed.and_then(|log| log.id()).map(str::to_owned).unwrap_or_else(|| f.to_string_lossy().into_owned());
+                let key = (name, session);
+                if let Some(event) = event_by_session.get(&(key.0.as_str(), key.1.as_str())) {
+                    if let Some(log) = parsed {
+                        if log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
+                        if !self.superseded.contains_key(&key) {
+                            if event.active && log.active() && has_progress { renewed_hooks.insert(key); }
                             continue;
                         }
-                    }
-                    if parsed.is_some_and(|log| !log.active()) { continue; }
-                    working = true;
-                    if reasons.is_empty() {
-                        reasons.push(Reason { source: "file".into(), tool: key.0.clone(), task: rel, detail: f.display().to_string() });
-                    }
-                    if need_count {
-                        sessions.insert(key);
+                        if log.finished(event) { ended.insert(key); continue; }
                     } else {
-                        break; // 只需 working：短路
+                        continue;
                     }
-                } else if need_count {
-                    if !event_by_session.is_empty() && self.transcripts.checkpoint(&f, &meta, now, |id| {
-                        event_by_session.contains_key(&(agent_label(&f.to_string_lossy()), id))
-                    }) { recent.insert(f.clone()); }
-                    match format {
-                        Some(Format::Codex) => older_codex_files.push(f),
-                        Some(Format::Antigravity) => older_antigravity_files.push(f),
-                        _ => {}
-                    }
+                }
+                if !has_progress || parsed.is_some_and(|log| !log.active()) { continue; }
+                working = true;
+                if reasons.is_empty() {
+                    reasons.push(Reason { source: "file".into(), tool: key.0.clone(), task: f.strip_prefix(&rule.base).unwrap_or(f).display().to_string(), detail: f.display().to_string() });
+                }
+                if need_count {
+                    sessions.insert(key);
+                } else {
+                    break; // 只需 working：短路
                 }
             }
             if !need_count && working { break; }
@@ -246,6 +263,7 @@ impl FileSource {
             let key = (label.to_owned(), id.to_owned());
             if self.superseded.contains_key(&key) { continue; }
             if event.active {
+                if progress_since.is_some_and(|cutoff| event.observed_at < cutoff) && !renewed_hooks.contains(&key) { continue; }
                 working = true;
                 sessions.insert(key);
                 if reasons.is_empty() {
@@ -258,8 +276,19 @@ impl FileSource {
             let active_ids = |tool: &'static str| {
                 sessions.iter().filter_map(move |(name, id)| (name == tool).then_some(id.as_str()))
             };
-            let codex_parents = self.transcripts.parents(Format::Codex, &older_codex_files, active_ids("Codex"));
-            let antigravity_parents = self.transcripts.parents(Format::Antigravity, &older_antigravity_files, active_ids("Antigravity"));
+            self.transcripts.retain(&recent, now, |path, id| {
+                if event_by_session.contains_key(&(agent_label(&path.to_string_lossy()), id)) {
+                    index.iter().find_map(|files| files.metadata(path))
+                } else { None }
+            });
+            let parents = |format, tool| {
+                let stale = self.history.rules.iter().zip(index.iter())
+                    .filter(move |(rule, _)| rule.format == Some(format))
+                    .flat_map(|(rule, files)| files.older(now_sys, rule.window));
+                self.transcripts.parents(format, stale, active_ids(tool))
+            };
+            let codex_parents = parents(Format::Codex, "Codex");
+            let antigravity_parents = parents(Format::Antigravity, "Antigravity");
             let mut chats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for (name, session) in &sessions {
                 let mut root = session.as_str();
@@ -278,7 +307,6 @@ impl FileSource {
             }
             self.cached_agents = chats.into_iter().map(|(name, ids)| (name, ids.len())).collect();
             self.previous_sessions = sessions;
-            self.transcripts.retain(&recent);
             self.last_count_at = Some(now);
         } else if !working {
             self.cached_agents.clear();
@@ -291,6 +319,51 @@ impl FileSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn cutoff_requires_progress_in_the_same_session_and_respects_stops() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".qoder/projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut source = FileSource::new(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 600,
+        }]);
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::seconds(30);
+        let old = cutoff - chrono::Duration::seconds(1);
+        let fresh = cutoff + chrono::Duration::seconds(1);
+        let mut hook = HookState { tool: "qoder".into(), session_id: "a".into(), active: true, turn_id: None, observed_at: old };
+        let tick = |source: &mut FileSource, hook: &HookState| source.evaluate_with_cutoff(now, std::slice::from_ref(hook), Some(cutoff));
+        assert!(!tick(&mut source, &hook).working, "expired hook alone");
+        let write = |id, time: DateTime<Utc>| {
+            let path = dir.join(format!("{id}.jsonl"));
+            std::fs::write(&path, format!(r#"{{"type":"user","sessionId":"{id}","message":{{"role":"user"}}}}"#)).unwrap();
+            std::fs::File::open(path).unwrap().set_modified(time.into()).unwrap();
+        };
+        write("b", fresh);
+        assert_eq!(tick(&mut source, &hook).agents, [("Qoder".into(), 1)], "another log cannot renew this hook");
+        write("b", old);
+        write("a", fresh);
+        assert_eq!(tick(&mut source, &hook).agents, [("Qoder".into(), 1)], "matching active log renews session");
+        hook.active = false;
+        hook.observed_at = now;
+        assert!(!tick(&mut source, &hook).working, "Stop retires matching log");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exact_custom_file_rule_protects_only_its_named_file() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("my-tool.log");
+        let mut src = FileSource::new(vec![FileRule { glob: path.display().to_string(), freshness_window_secs: 60 }]);
+        std::fs::write(dir.join("other.log"), "unrelated").unwrap();
+        assert!(!src.evaluate(Utc::now()).working);
+        std::fs::write(&path, "working").unwrap();
+        assert!(src.evaluate(Utc::now()).working);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn later_codex_turn_and_native_abort_supersede_only_the_matching_hook() {
@@ -553,7 +626,7 @@ mod tests {
         for rule in &mut rules {
             rule.glob = root.join(rule.glob.strip_prefix("~/").unwrap()).display().to_string();
         }
-        let mut source = FileSource::new(rules);
+        let mut source = FileSource::new(rules.clone());
         for app in ["antigravity", "antigravity-cli", "antigravity-ide"] {
             let brain = root.join(".gemini").join(app).join("brain");
             let chat = brain.join("chat-1");
@@ -569,7 +642,7 @@ mod tests {
                 fs::write(path, b"test").unwrap();
             }
             assert!(!source.evaluate(Utc::now()).working, "{app}: unrelated files");
-            assert!(!rule_status(&source.rules, Utc::now()).iter().any(|r| r.fresh));
+            assert!(!rule_status(&rules, Utc::now()).iter().any(|r| r.fresh));
 
             let primary = logs.join("transcript.jsonl");
             fs::write(&primary, b"{\"type\":\"USER_INPUT\"}\n").unwrap();
@@ -579,7 +652,7 @@ mod tests {
             let report = source.evaluate(now);
             assert!(report.working, "{app}: primary transcript");
             assert_eq!(report.agents, [("Antigravity".into(), 1)]);
-            assert_eq!(rule_status(&source.rules, now).iter().filter(|r| r.fresh).count(), 1);
+            assert_eq!(rule_status(&rules, now).iter().filter(|r| r.fresh).count(), 1);
             let other = brain.join("chat-2/.system_generated/logs");
             fs::create_dir_all(&other).unwrap();
             fs::copy(&primary, other.join("transcript.jsonl")).unwrap();
@@ -726,9 +799,8 @@ mod tests {
         write_turn("review", Some("chat-a"), Some("task_complete"));
         write_turn("aborted", None, Some("turn_aborted"));
         write_turn("chat-b", None, None);
-        let mut source = FileSource::new(vec![FileRule {
-            glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180,
-        }]);
+        let rule = FileRule { glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180 };
+        let mut source = FileSource::new(vec![rule.clone()]);
         let report = source.evaluate(Utc::now());
         assert!(report.working);
         assert_eq!(report.agents, [("Codex".into(), 2)]);
@@ -743,7 +815,7 @@ mod tests {
         write_turn("chat-a", None, None);
         let worker = std::fs::File::options().write(true).open(dir.join("worker.jsonl")).unwrap();
         worker.set_modified(SystemTime::now() - Duration::from_secs(300)).unwrap();
-        let mut cold = FileSource::new(source.rules.clone());
+        let mut cold = FileSource::new(vec![rule]);
         assert_eq!(cold.evaluate(Utc::now()).agents, [("Codex".into(), 1)]);
         std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
     }

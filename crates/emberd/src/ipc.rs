@@ -8,8 +8,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::Sender;
 
 pub enum EngineMsg {
+    PowerChanged,
+    FilesChanged,
+    FilesChecked,
     Request { req: Request, reply: Sender<Response> },
-    HelperHello { generation: u64, version: String, writer: UnixStream },
+    HelperHello { generation: u64, version: String, build: Option<u32>, writer: UnixStream },
     HelperAck { generation: u64, actual: Option<bool>, error: Option<String> },
     HelperEof { generation: u64 },
 }
@@ -74,8 +77,8 @@ fn helper_loop(stream: UnixStream, tx: Sender<EngineMsg>, generation: u64) {
     if writer.set_write_timeout(Some(std::time::Duration::from_secs(1))).is_err() { return; }
     let mut lines = BufReader::new(stream).lines();
     let Some(Ok(line)) = lines.next() else { return };
-    let Ok(HelperMsg::Hello { version }) = codec::decode_line(&line) else { return };
-    if tx.send(EngineMsg::HelperHello { generation, version, writer }).is_err() { return; }
+    let Ok(HelperMsg::Hello { version, build }) = codec::decode_line(&line) else { return };
+    if tx.send(EngineMsg::HelperHello { generation, version, build, writer }).is_err() { return; }
     for line in lines {
         let Ok(line) = line else { break };
         let Ok(HelperMsg::Ack { actual, error }) = codec::decode_line(&line) else { continue };

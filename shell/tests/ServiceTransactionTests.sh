@@ -14,8 +14,79 @@ agent_plist="$agents/agent.plist"
 agent=agent
 helper=helper
 domain=gui/501
+uid=501
 paths=("$helper_dir/$helper" "$helper_plist" "$bin/ember" "$bin/emberd" "$agent_plist")
 mkdir -p "$stage" "$fixture/jobs"
+
+# Live snapshots with the same public version must identify both backend builds.
+(
+    expected_version=0.0.2
+    expected_build=7
+    job_running() { return 0; }
+    as_user() {
+        if [[ "$1" == "$stage/ember" ]]; then printf '%s\n' "$snapshot"; else "$@"; fi
+    }
+    for builds in '7 7' '6 7' '7 6' 'null 7' '7 null' 'null null'; do
+        read -r db hb <<<"$builds"
+        snapshot='{"daemon_version":"0.0.2","desired_disablesleep":false,"helper":{"version":"0.0.2","connected":true,"actual":false}}'
+        snapshot=$(/usr/bin/perl -MJSON::PP -e '
+            my ($s, $db, $hb) = @ARGV; my $data = decode_json($s);
+            $data->{daemon_build} = 0 + $db unless $db eq "null";
+            $data->{helper}{build} = 0 + $hb unless $hb eq "null";
+            print encode_json($data)' "$snapshot" "$db" "$hb")
+        if [[ "$builds" == '7 7' ]]; then
+            ready || { echo 'matching builds rejected' >&2; exit 1; }
+        elif ready; then
+            echo "stale build accepted: $builds" >&2; exit 1
+        fi
+    done
+)
+
+# A leftovers-only ./bin directory must never select an old privileged payload.
+(
+    src="$fixture/checkout"
+    mkdir -p "$src/scripts" "$src/shell" "$src/bin" "$src/tools" "$src/crates/ember-proto"
+    cp "$(dirname "$0")/../../scripts/install.sh" "$src/scripts/"
+    cp "$(dirname "$0")/../../Cargo.toml" "$src/"
+    cp "$(dirname "$0")/../../crates/ember-proto/BACKEND_BUILD" "$src/crates/ember-proto/"
+    touch "$src/shell/install-helper.sh" "$src/shell/uninstall-helper.sh"
+    for name in ember emberd ember-helper; do
+        printf '#!/bin/sh\nexit 97\n' > "$src/bin/$name"
+        chmod +x "$src/bin/$name"
+    done
+    printf '#!/bin/sh\necho 501\n' > "$src/tools/id"
+    printf '#!/bin/sh\necho "host: aarch64-apple-darwin"\n' > "$src/tools/rustc"
+    cat > "$src/tools/cargo" <<'MOCK_CARGO'
+#!/bin/bash
+set -eu
+target=$CARGO_BUILD_TARGET
+while (( $# > 0 )); do
+    case "$1" in --target) target=$2; shift ;; --target-dir) output=$2; shift ;; esac
+    shift
+done
+mkdir -p "$output/$target/release"
+for name in ember emberd ember-helper; do echo "new $name" > "$output/$target/release/$name"; done
+MOCK_CARGO
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "$PWD/authorization-args"\nexit 98\n' > "$src/tools/sudo"
+    chmod +x "$src/tools/"*
+    rc=0
+    SUDO_UID=501 PATH="$src/tools:$PATH" CARGO_TARGET_DIR="$src/build output" CARGO_BUILD_TARGET=other \
+        /bin/bash "$src/scripts/install.sh" || rc=$?
+    [[ "$rc" == 98 ]] || { echo "source build failed before the simulated authorization (exit $rc)" >&2; exit 1; }
+    for name in ember emberd ember-helper; do
+        /usr/bin/grep -Fxq "$src/build output/aarch64-apple-darwin/release/$name" "$src/authorization-args" ||
+            { echo "installer skipped newly built $name" >&2; exit 1; }
+    done
+)
+
+# Derive the LaunchDaemon's identity from the staged binary before any install.
+printf 'int main(void) { return 0; }\n' | xcrun clang -x c - -o "$stage/emberd"
+/usr/bin/codesign --force --sign - --options runtime "$stage/emberd" 2>/dev/null
+cdhash=$(/usr/bin/codesign -d --verbose=4 "$stage/emberd" 2>&1 | /usr/bin/awk -F= '$1 == "CDHash" {print $2}')
+[[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]
+make_plists
+[[ "$(/usr/bin/plutil -extract ProgramArguments.2 raw "$stage/$helper.plist")" == "$uid" ]]
+[[ "$(/usr/bin/plutil -extract ProgramArguments.3 raw "$stage/$helper.plist")" == "$cdhash" ]]
 
 as_user() { "$@"; }
 write_bin() { "$@"; }
@@ -70,6 +141,10 @@ rm "$fixture/copy"
 attempt success install
 echo 'user setting' > "$runtime/config.toml"
 for f in "${paths[@]}"; do echo 'older build' > "$f"; chmod 751 "$f"; done
+# The previous public release used only the socket path in the helper arguments.
+/usr/bin/plutil -remove ProgramArguments.3 "$stage/$helper.plist"
+/usr/bin/plutil -remove ProgramArguments.2 "$stage/$helper.plist"
+/bin/cp "$stage/$helper.plist" "$helper_plist"
 before=$(snapshot)
 for fault in copy bootstrap handshake; do
     touch "$fixture/$fault"

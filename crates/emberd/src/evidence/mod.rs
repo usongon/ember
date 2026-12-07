@@ -1,4 +1,7 @@
 pub mod file;
+mod history;
+#[cfg(target_os = "macos")]
+mod fsevents;
 pub mod lease;
 pub mod process;
 mod transcript;

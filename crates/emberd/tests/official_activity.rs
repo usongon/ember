@@ -43,11 +43,15 @@ impl Fixture {
     }
 
     fn start(&mut self) {
+        self.start_with_tick(1);
+    }
+
+    fn start_with_tick(&mut self, tick_secs: u64) {
         self.run(&[
             "config",
             "set",
             "--json",
-            r#"{"tick_secs":1,"notify":false,"keep_awake_with_lid_closed":false}"#,
+            &json!({"tick_secs":tick_secs, "notify":false, "keep_awake_with_lid_closed":false}).to_string(),
         ]);
         let stderr = fs::File::create(self.home.join("daemon.log")).unwrap();
         self.daemon = Some(
@@ -183,6 +187,18 @@ fn set_age(path: &Path, seconds: u64) {
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(seconds))
         .unwrap();
+}
+
+#[test]
+fn file_activity_wakes_the_engine_with_a_long_configured_tick() {
+    let mut fixture = Fixture::new();
+    let log = fixture.log(".qoder/projects/test/session.jsonl", &[
+        json!({"type":"user","sessionId":"q","message":{"role":"user"}}),
+    ]);
+    fixture.start_with_tick(3600);
+    fixture.expect("Qoder", 1, false);
+    fs::remove_file(log).unwrap();
+    fixture.expect("Qoder", 0, false);
 }
 
 #[test]
