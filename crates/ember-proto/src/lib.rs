@@ -7,6 +7,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+/// Backend revision shared with the app bundle and both installers.
+pub const BACKEND_BUILD: u32 = include!("../BACKEND_BUILD");
+
 /// R2 类型约束：process 源类型上无 Idle（进程消失≠任务完成）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcessVerdict { Working, Unknown }
@@ -61,12 +64,13 @@ impl BatteryStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BlockedReason { LowBattery, BatteryPolicy, BatteryUnknown, InvalidConfig }
+pub enum BlockedReason { LowBattery, BatteryPolicy, BatteryUnknown, InvalidConfig, Thermal }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HelperStatus {
     pub connected: bool,
     pub version: Option<String>,
+    pub build: Option<u32>,
     pub actual: Option<bool>,
     pub last_error: Option<String>,
 }
@@ -81,6 +85,7 @@ pub struct AgentActivity {
 pub struct StateSnapshot {
     pub tick_at: DateTime<Utc>,
     #[serde(default)] pub daemon_version: String,
+    pub daemon_build: Option<u32>,
     pub idle_protected: Option<bool>,
     pub blocked_reason: Option<BlockedReason>,
     pub battery_threshold: Option<u8>,
@@ -131,7 +136,7 @@ pub enum Response {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HelperMsg {
-    Hello { version: String },
+    Hello { version: String, build: Option<u32> },
     SetSleep { disabled: bool },
     Ack { actual: Option<bool>, error: Option<String> },
 }
@@ -290,11 +295,13 @@ mod tests {
         let resp = Response::Err { code: "x".into(), message: "y".into() };
         assert_eq!(codec::decode_line::<Response>(&codec::encode_line(&resp)).unwrap(), resp);
         for m in [
-            HelperMsg::Hello { version: "0.0.1".into() },
+            HelperMsg::Hello { version: "0.0.2".into(), build: Some(BACKEND_BUILD) },
             HelperMsg::SetSleep { disabled: true },
             HelperMsg::Ack { actual: Some(false), error: Some("e".into()) },
         ] {
             assert_eq!(codec::decode_line::<HelperMsg>(&codec::encode_line(&m)).unwrap(), m);
         }
+        assert_eq!(codec::decode_line::<HelperMsg>(r#"{"type":"hello","version":"0.0.2"}"#).unwrap(),
+                   HelperMsg::Hello { version: "0.0.2".into(), build: None });
     }
 }

@@ -11,7 +11,7 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
     private var settingsWindow: NSWindow?
     private var observation: AnyCancellable?
     private var iconName: String?
-    private var clickMonitors: [Any] = []
+    private var dismissalMonitors: [Any] = []
 
     static func main() {
         let app = NSApplication.shared
@@ -34,7 +34,8 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
 
         updateIcon()
         observation = model.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.updateIcon() }
-        popover.behavior = .transient
+        // The button toggles on mouse-up. Keep AppKit from dismissing on the preceding mouse-down.
+        popover.behavior = .applicationDefined
         popover.animates = false
         popover.delegate = self
         let panel = NSHostingController(rootView: MenuPanel(model: model) { [weak self] in
@@ -57,31 +58,45 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
     func popoverWillShow(_ notification: Notification) { model.showMenu(true) }
     func popoverDidShow(_ notification: Notification) {
         // A status item can show its popover while another app keeps keyboard focus.
-        // Observe mouse-down only while it is visible and let the target handle the click.
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
-            self?.popover.close()
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] event in
+            self?.dismissForOutsideClick(event)
         }) {
-            clickMonitors.append(monitor)
+            dismissalMonitors.append(monitor)
         }
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
-            guard let self, let target = event.window, target !== self.item?.button?.window else { return event }
-            // Controls and any child windows opened by the popover belong to the panel.
-            var window: NSWindow? = target
-            while let current = window {
-                if current === self.popover.contentViewController?.view.window { return event }
-                window = current.parent
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown), handler: { [weak self] event in
+            if event.type == .keyDown {
+                guard event.keyCode == 53 else { return event }
+                self?.popover.close()
+                return nil
             }
-            self.popover.close()
+            self?.dismissForOutsideClick(event)
             return event
         }) {
-            clickMonitors.append(monitor)
+            dismissalMonitors.append(monitor)
         }
     }
 
+    func dismissForOutsideClick(_ event: NSEvent) {
+        let target = event.window
+        // Menu-bar tracking can forward the button gesture after a monitor has seen its press.
+        // Global events have no local window. Their Quartz position uses AppKit coordinates when unflipped.
+        let point = target?.convertPoint(toScreen: event.locationInWindow)
+            ?? event.cgEvent?.unflippedLocation ?? event.locationInWindow
+        if let button = item?.button, let window = button.window,
+           window.convertToScreen(button.convert(button.bounds, to: nil)).contains(point) { return }
+
+        var window = target
+        while let current = window {
+            if current === popover.contentViewController?.view.window { return }
+            window = current.parent
+        }
+        popover.close()
+    }
+
     func popoverWillClose(_ notification: Notification) {
-        clickMonitors.forEach(NSEvent.removeMonitor)
-        clickMonitors.removeAll()
+        dismissalMonitors.forEach(NSEvent.removeMonitor)
+        dismissalMonitors.removeAll()
     }
 
     func popoverDidClose(_ notification: Notification) { model.showMenu(false) }

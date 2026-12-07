@@ -2,9 +2,15 @@
 # 构建和校验用于拖拽安装的 macOS 镜像。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --locked --release --workspace
+# Match the Swift app architecture even when the checkout configures another
+# default Cargo target. Package only the directory selected for this build.
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+target=aarch64-apple-darwin
+cargo build --locked --release --workspace --target-dir "$target_dir" --target "$target"
 VERSION=$(awk '/^\[workspace.package\]/{found=1; next} found && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+BACKEND_BUILD=$(cat crates/ember-proto/BACKEND_BUILD)
+[[ "$BACKEND_BUILD" =~ ^[1-9][0-9]*$ ]]
 RELEASE="$VERSION.beta"
 mkdir -p dist
 STAGE=$(mktemp -d "$PWD/dist/.ember-build.XXXXXX")
@@ -35,14 +41,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Ember</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>6</string>
+  <key>CFBundleVersion</key><string>$BACKEND_BUILD</string>
   <key>EmberReleaseName</key><string>$RELEASE</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 PLIST
-BIN="${CARGO_TARGET_DIR:-target}/release"
+BIN="$target_dir/$target/release"
 cp "$BIN/ember" "$BIN/emberd" "$BIN/ember-helper" "$APP/Contents/Resources/bin/"
+daemon="$APP/Contents/Resources/bin/emberd"
+codesign --force --sign - --options runtime "$daemon"
+codesign --verify --strict "$daemon"
+daemon_cdhash=$(codesign -d --verbose=4 "$daemon" 2>&1 | awk -F= '$1 == "CDHash" {print $2}')
+[[ "$daemon_cdhash" =~ ^[0-9a-f]{40}$ ]]
 cp shell/install-helper.sh shell/uninstall-helper.sh "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/uninstall-helper.sh"
 cp LICENSE "$APP/Contents/Resources/LICENSE"   # 许可随 app 分发，不露在 DMG 窗口
@@ -62,7 +73,8 @@ test -s "$APP/Contents/Resources/Ember.icns"
     digest=$(shasum -a 256 "$file" | cut -d' ' -f1)
     printf '    "%s": "%s",\n' "$(basename "$file")" "$digest"
   done
-  echo '] }'
+  echo ']'
+  printf 'static let daemonCDHash = "%s"\n}\n' "$daemon_cdhash"
 } > "$STAGE/EmberPayload.swift"
 swiftc -parse-as-library -O shell/*.swift "$STAGE/EmberPayload.swift" \
   -o "$APP/Contents/MacOS/Ember" -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit

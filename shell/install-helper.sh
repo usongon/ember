@@ -10,6 +10,8 @@ configure() {
     stage="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
     uid="${1:?Missing login UID}"
     expected_version="${2:?Missing backend version}"
+    expected_build="${3:?Missing backend build}"
+    [[ "$expected_build" =~ ^[1-9][0-9]*$ ]] || { echo "无效的后台构建号" >&2; exit 1; }
     [[ "$uid" =~ ^[1-9][0-9]*$ ]] || { echo "无效的登录用户" >&2; exit 1; }
     user_home="$(as_user /bin/sh -c 'printf %s "$HOME"')"
     [[ "$user_home" == /* && "$user_home" != / ]] || { echo "无法确定用户主目录" >&2; exit 1; }
@@ -43,7 +45,11 @@ write_bin() {
 }
 
 make_plists() {
-    local label file
+    local label file cdhash
+    /usr/bin/codesign --verify --strict "$stage/emberd" || return 1
+    cdhash=$(/usr/bin/codesign -d --verbose=4 "$stage/emberd" 2>&1 |
+        /usr/bin/awk -F= '$1 == "CDHash" {print $2}') || return 1
+    [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]] || { echo "安装包缺少有效的守护进程 CDHash" >&2; return 1; }
     for label in "$agent" "$helper"; do
         file="$stage/$label.plist"
         /usr/bin/plutil -create xml1 "$file"
@@ -54,6 +60,8 @@ make_plists() {
     done
     /usr/bin/plutil -insert ProgramArguments.0 -string "$helper_dir/$helper" "$stage/$helper.plist"
     /usr/bin/plutil -insert ProgramArguments.1 -string "$runtime/ember.sock" "$stage/$helper.plist"
+    /usr/bin/plutil -insert ProgramArguments.2 -string "$uid" "$stage/$helper.plist"
+    /usr/bin/plutil -insert ProgramArguments.3 -string "$cdhash" "$stage/$helper.plist"
     /usr/bin/plutil -insert ProgramArguments.0 -string "$bin/emberd" "$stage/$agent.plist"
     /usr/bin/plutil -insert StandardErrorPath -string "$runtime/emberd.log" "$stage/$agent.plist"
     /bin/chmod 644 "$stage/$agent.plist"
@@ -134,11 +142,12 @@ ready() {
     as_user "$stage/ember" status --live --json | as_user /usr/bin/perl -MJSON::PP -e '
         local $/; my $s = decode_json(<STDIN>);
         my $h = $s->{helper};
-        my $v = shift @ARGV;
+        my ($v, $b) = @ARGV;
         exit 1 unless $s->{daemon_version} eq $v && $h->{version} eq $v && $h->{connected}
+            && defined($s->{daemon_build}) && $s->{daemon_build} eq $b && defined($h->{build}) && $h->{build} eq $b
             && !defined($h->{last_error}) && JSON::PP::is_bool($h->{actual})
             && JSON::PP::is_bool($s->{desired_disablesleep}) && $h->{actual} == $s->{desired_disablesleep};
-    ' -- "$expected_version"
+    ' -- "$expected_version" "$expected_build"
 }
 wait_for_services() {
     local until=$((SECONDS + 15))

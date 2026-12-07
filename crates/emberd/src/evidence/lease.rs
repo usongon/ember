@@ -59,21 +59,30 @@ impl LeaseSource {
 
 impl EvidenceSource for LeaseSource {
     fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
+        self.evaluate_with_cutoff(now, None)
+    }
+}
+
+impl LeaseSource {
+    pub fn evaluate_with_cutoff(&mut self, now: DateTime<Utc>, progress_since: Option<DateTime<Utc>>) -> SourceReport {
         let records = ember_proto::lease_io::read_all(&self.dir);
         let out = reconcile(&records, now);
         // 先从 verdicts 构建报告（顺序硬保证），再应用文件动作。
-        let working = out.verdicts.iter().any(|(_, v)| *v == LeaseVerdict::Working);
+        let active: Vec<_> = records.iter().zip(&out.verdicts)
+            .filter(|(r, (_, verdict))| *verdict == LeaseVerdict::Working
+                && progress_since.is_none_or(|since| r.updated_at >= since))
+            .map(|(record, _)| record).collect();
+        let working = !active.is_empty();
         // explicit_end 仅在「有 Released 且无 Expired 混入」时成立：
         // Expired 是沉默/崩溃（非显式结束），混入时必须走 grace（spec skip-grace「全部显式结束」）。
         let released = out.verdicts.iter().any(|(_, v)| *v == LeaseVerdict::Released);
-        let expired = out.verdicts.iter().any(|(_, v)| *v == LeaseVerdict::Expired);
-        let explicit_end = released && !expired;
-        let reasons: Vec<Reason> = records.iter()
-            .filter(|r| out.verdicts.iter().any(|(id, v)| id == &r.id && *v == LeaseVerdict::Working))
+        // A TTL-valid but quiet session still represents silence on closed battery.
+        let explicit_end = released && out.verdicts.iter().all(|(_, v)| *v == LeaseVerdict::Released);
+        let reasons: Vec<Reason> = active.iter()
             .map(|r| Reason { source: "lease".into(), tool: r.tool.clone(), task: r.task.clone(), detail: format!("lease {}", r.id) })
             .collect();
         let mut agents: Vec<(String, usize)> = vec![];
-        for r in records.iter().filter(|r| out.verdicts.iter().any(|(id, v)| id == &r.id && *v == LeaseVerdict::Working)) {
+        for r in active {
             match agents.iter_mut().find(|(n, _)| *n == r.tool) {
                 Some((_, c)) => *c += 1,
                 None => agents.push((r.tool.clone(), 1)),
@@ -156,6 +165,22 @@ mod tests {
         assert_eq!(out.delete, vec!["L"]);
     }
     #[test]
+    fn quiet_long_lease_is_ignored_on_closed_battery_but_remains_renewable() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("L.json");
+        let mut r = rec(LeaseState::Active, 1000, 1000, 3600, 86400);
+        ember_proto::lease_io::write_atomic(&path, &r).unwrap();
+        let mut source = LeaseSource::new(dir.clone());
+        assert!(!source.evaluate_with_cutoff(now(1400), Some(now(1100))).working);
+        assert!(source.evaluate(now(1400)).working);
+        r.updated_at = now(1390);
+        ember_proto::lease_io::write_atomic(&path, &r).unwrap();
+        assert!(source.evaluate_with_cutoff(now(1400), Some(now(1100))).working);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn lease_source_reports_released_before_reap() {
         let d = std::env::temp_dir().join(format!("ember-lease-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
@@ -167,6 +192,20 @@ mod tests {
         assert!(!report.working);
         assert!(!d.join("L.json").exists(), "报告产出后文件已删");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn a_quiet_lease_still_gets_grace_when_another_lease_releases() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let a = rec(LeaseState::Active, 1000, 1000, 3600, 86400);
+        let mut b = rec(LeaseState::Released, 1000, 1399, 3600, 86400);
+        b.id = "B".into();
+        for lease in [a, b] {
+            ember_proto::lease_io::write_atomic(&dir.join(format!("{}.json", lease.id)), &lease).unwrap();
+        }
+        let r = LeaseSource::new(dir.clone()).evaluate_with_cutoff(now(1400), Some(now(1100)));
+        assert!(!r.working && !r.explicit_end);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn mixed_released_and_expired_not_explicit_end() {

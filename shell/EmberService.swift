@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 enum EmberService {
-    enum State { case absent, current, needsUpdate, needsRepair }
+    enum State { case absent, current, reconnecting, needsUpdate, needsRepair }
     enum Failure: LocalizedError {
         case cancelled
         case operation(String)
@@ -89,7 +89,9 @@ enum EmberService {
             "KeepAlive": true, "StandardErrorPath": runtime + "/emberd.log"
         ])
         let helperOK = plistMatches(helperPlist, [
-            "Label": helper, "ProgramArguments": [helperPath, runtime + "/ember.sock"],
+            "Label": helper, "ProgramArguments": [
+                helperPath, runtime + "/ember.sock", String(getuid()), EmberPayload.daemonCDHash
+            ],
             "RunAtLoad": true, "KeepAlive": true
         ])
         return agentOK && helperOK ? .current : .needsUpdate
@@ -99,37 +101,59 @@ enum EmberService {
         struct Helper: Decodable {
             let connected: Bool
             let version: String?
+            let build: Int?
             let actual: Bool?
             let last_error: String?
         }
         let daemon_version: String
+        let daemon_build: Int?
         let desired_disablesleep: Bool
         let helper: Helper
     }
 
-    private static func liveProblem() -> String? {
+    private enum LiveIssue {
+        case reconnecting
+        case failure(String)
+
+        var message: String {
+            switch self {
+            case .reconnecting: return "电源助手正在重新连接。"
+            case .failure(let message): return message
+            }
+        }
+    }
+
+    private static var backendBuild: Int? {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init)
+    }
+
+    private static func liveProblem() -> LiveIssue? {
         for label in [guiJob, systemJob] {
             guard let description = job(label),
                   description.components(separatedBy: .newlines).contains(where: {
                       $0.trimmingCharacters(in: .whitespaces) == "state = running"
-                  }) else { return "launchd 尚未运行 \(label)。" }
+                  }) else { return .failure("launchd 尚未运行 \(label)。") }
         }
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              let build = backendBuild,
               let cli = Bundle.main.resourceURL?.appendingPathComponent("bin/ember"),
               let response = try? run(cli.path, ["status", "--live", "--json"]),
               response.code == 0,
               let status = try? JSONDecoder().decode(LiveStatus.self, from: Data(response.output.utf8))
-        else { return "守护进程未通过实时连接返回状态。" }
-        guard status.daemon_version == version else { return "守护进程仍在运行旧版本。" }
-        guard status.helper.connected, status.helper.version == version else {
-            return "电源助手尚未连接，或仍在运行旧版本。"
+        else { return .failure("守护进程未通过实时连接返回状态。") }
+        guard status.daemon_version == version, status.daemon_build == build else {
+            return .failure("守护进程仍在运行旧版本。")
         }
-        if let error = status.helper.last_error { return "电源助手报告错误：\(error)" }
-        guard status.helper.actual == status.desired_disablesleep else { return "电源助手尚未确认当前设置。" }
+        guard status.helper.connected else { return .reconnecting }
+        guard status.helper.version == version, status.helper.build == build else {
+            return .failure("电源助手仍在运行旧版本。")
+        }
+        if let error = status.helper.last_error { return .failure("电源助手报告错误：\(error)") }
+        guard status.helper.actual == status.desired_disablesleep else { return .failure("电源助手尚未确认当前设置。") }
         return nil
     }
 
-    private static func waitForServices(seconds: TimeInterval) -> String? {
+    private static func waitForServices(seconds: TimeInterval) -> LiveIssue? {
         let deadline = ProcessInfo.processInfo.systemUptime + seconds
         while let problem = liveProblem() {
             if ProcessInfo.processInfo.systemUptime >= deadline { return problem }
@@ -141,7 +165,11 @@ enum EmberService {
     static func inspect() -> State {
         let disk = diskState()
         guard disk == .current else { return disk }
-        return waitForServices(seconds: 4) == nil ? .current : .needsRepair
+        switch waitForServices(seconds: 4) {
+        case nil: return .current
+        case .reconnecting: return .reconnecting
+        case .failure: return .needsRepair
+        }
     }
 
     static func install() throws {
@@ -150,7 +178,7 @@ enum EmberService {
             throw Failure.operation("后台文件与此版本不一致。请点修复，再检查安装权限。")
         }
         if let problem = waitForServices(seconds: 15) {
-            throw Failure.operation("\(problem) 请检查系统设置中的后台项目，然后点修复。")
+            throw Failure.operation("\(problem.message) 请检查系统设置中的后台项目，然后点修复。")
         }
     }
 
@@ -168,10 +196,11 @@ enum EmberService {
     private static func authorize(script: String) throws {
         guard let resources = Bundle.main.resourceURL else { throw Failure.operation("找不到 Ember 安装资源。") }
         let payloads = ["install-helper.sh", "uninstall-helper.sh", "ember", "emberd", "ember-helper"]
-        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              let build = backendBuild else {
             throw Failure.operation("安装包缺少后台服务版本。请重新复制 Ember.app。")
         }
-        var arguments = [resources.path, String(getuid()), script, version]
+        var arguments = [resources.path, String(getuid()), script, version, String(build)]
         for name in payloads {
             guard let hash = EmberPayload.sha256[name], hash.count == 64, hash.allSatisfy(\.isHexDigit) else {
                 throw Failure.operation("安装包缺少 \(name) 的校验信息。请重新复制 Ember.app。")
@@ -190,7 +219,8 @@ enum EmberService {
         uid=$2
         script=$3
         version=$4
-        shift 4
+        build=$5
+        shift 5
         for name in install-helper.sh uninstall-helper.sh ember emberd ember-helper; do
             case "$name" in *.sh) path="$resources/$name";; *) path="$resources/bin/$name";; esac
             /usr/bin/sudo -n -H -u "#$uid" /bin/cat "$path" > "$stage/$name"
@@ -203,7 +233,7 @@ enum EmberService {
         done
         /bin/chmod 711 "$stage"
         /bin/chmod 755 "$stage/ember" "$stage/emberd"
-        /bin/bash "$stage/$script" "$uid" "$version"
+        /bin/bash "$stage/$script" "$uid" "$version" "$build"
         """#
         let command = "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash -c " +
             ([bootstrap, "ember"] + arguments).map(quote).joined(separator: " ")

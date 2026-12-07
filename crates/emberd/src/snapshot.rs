@@ -26,7 +26,8 @@ mod tests {
     fn snap(status: Status) -> StateSnapshot {
         StateSnapshot {
             tick_at: chrono::Utc.timestamp_opt(1000, 0).unwrap(),
-            daemon_version: "1".into(), idle_protected: Some(false), blocked_reason: None, manual_until: None, battery_threshold: Some(20),
+            daemon_version: "1".into(), daemon_build: Some(BACKEND_BUILD),
+            idle_protected: Some(false), blocked_reason: None, manual_until: None, battery_threshold: Some(20),
             status, hold: matches!(status, Status::Holding | Status::Grace),
             reasons: vec![], agents: vec![], manual: ManualMode::Auto,
             battery: BatteryStatus { percent: Some(80), charging: Some(true), present: Some(true), stale: false, veto: false },
@@ -34,6 +35,15 @@ mod tests {
             helper: HelperStatus::default(),
             warnings: vec![],
         }
+    }
+    #[test]
+    fn legacy_snapshot_decodes_with_unknown_builds() {
+        let mut old = serde_json::to_value(snap(Status::Idle)).unwrap();
+        old.as_object_mut().unwrap().remove("daemon_build");
+        old["helper"].as_object_mut().unwrap().remove("build");
+        let decoded: StateSnapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(decoded.daemon_build, None);
+        assert_eq!(decoded.helper.build, None);
     }
     #[test]
     fn unchanged_content_no_write_even_if_tick_differs() {

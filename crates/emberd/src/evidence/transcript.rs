@@ -449,28 +449,6 @@ impl Transcript {
 pub(super) struct Transcripts(HashMap<PathBuf, Transcript>);
 
 impl Transcripts {
-    // Keep an already parsed hook session's cursor while it is quiet. On a
-    // later append we can still order an undated prompt after the old Stop.
-    pub fn checkpoint(
-        &mut self,
-        path: &Path,
-        meta: &Metadata,
-        now: DateTime<Utc>,
-        hooked: impl FnOnce(&str) -> bool,
-    ) -> bool {
-        let Some(log) = self.0.get_mut(path) else {
-            return false;
-        };
-        if !log.id.as_deref().is_some_and(hooked) {
-            return false;
-        }
-        if log.inode == meta.ino() && log.size == meta.len() && log.modified == meta.modified().ok()
-        {
-            log.scanned_at = Some(now);
-        }
-        true
-    }
-
     /// Unrecognized formats retain mtime-based protection.
     pub fn inspect(
         &mut self,
@@ -487,10 +465,10 @@ impl Transcripts {
         self.0.get(path)
     }
 
-    pub fn parents<'a>(
+    pub fn parents<'a, 'p>(
         &self,
         format: Format,
-        older_files: &[PathBuf],
+        older_files: impl Iterator<Item = &'p PathBuf> + Clone,
         active_ids: impl Iterator<Item = &'a str>,
     ) -> HashMap<String, String> {
         let mut parents = HashMap::new();
@@ -517,7 +495,7 @@ impl Transcripts {
             }
             // An official event can outlive its transcript's freshness window.
             // Read just the launch record to recover the relationship after a restart.
-            let path = older_files.iter().find(|path| match format {
+            let path = older_files.clone().find(|path| match format {
                 Format::Antigravity => antigravity_id(path) == Some(id.as_str()),
                 Format::Codex => path
                     .file_stem()
@@ -554,7 +532,21 @@ impl Transcripts {
         parents
     }
 
-    pub fn retain(&mut self, recent: &HashSet<PathBuf>) {
-        self.0.retain(|path, _| recent.contains(path));
+    // Quiet sessions with an official hook still need a cursor to order a later
+    // undated append against Stop. Consult the index only for already parsed logs.
+    pub fn retain<'a>(
+        &mut self,
+        recent: &HashSet<PathBuf>,
+        now: DateTime<Utc>,
+        mut checkpoint: impl FnMut(&Path, &str) -> Option<&'a Metadata>,
+    ) {
+        self.0.retain(|path, log| {
+            if recent.contains(path) { return true; }
+            let Some(meta) = log.id.as_deref().and_then(|id| checkpoint(path, id)) else { return false };
+            if log.inode == meta.ino() && log.size == meta.len() && log.modified == meta.modified().ok() {
+                log.scanned_at = Some(now);
+            }
+            true
+        });
     }
 }

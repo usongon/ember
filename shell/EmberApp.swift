@@ -61,6 +61,7 @@ final class Model: ObservableObject {
         case .absent: return "后台服务未启用"
         case .needsUpdate: return "后台服务需要更新"
         case .needsRepair: return "后台服务需要修复"
+        case .reconnecting: return "正在等待电源助手连接"
         case .current: return live?.headline ?? (checking ? "正在连接后台服务" : "后台服务未连接")
         }
     }
@@ -94,7 +95,7 @@ final class Model: ObservableObject {
     }
 
     func refresh(force: Bool = false) {
-        guard ready, !busy, !fetching else { return }
+        guard ready || service == .reconnecting, !busy, !fetching else { return }
         let modified = try? snapshot.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         guard force || menuOpen || modified != lastChange || Date().timeIntervalSince(lastCheck) >= 30 else { return }
         lastChange = modified
@@ -105,12 +106,18 @@ final class Model: ObservableObject {
             let status = await Task.detached(priority: .utility) { try? EmberCLI.liveStatus() }.value
             fetching = false
             guard requestGeneration == generation else { refresh(force: true); return }
+            let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(UInt32.init)
             if let status, let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-               status.daemon_version != version || (status.helper.connected && status.helper.version != version) {
+               status.daemon_version != version || status.daemon_build != build ||
+               (status.helper.connected && (status.helper.version != version || status.helper.build != build)) {
                 live = nil
                 service = .needsUpdate
                 checking = false
                 return
+            }
+            if service == .reconnecting, let status, status.helper.connected,
+               status.helper.last_error == nil, status.helper.actual == status.desired_disablesleep {
+                service = .current
             }
             live = status
             checking = false

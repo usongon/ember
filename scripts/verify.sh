@@ -25,8 +25,8 @@ echo "[4] 当前状态"
 echo "[5] 诊断"
 "$EMBER" doctor 2>&1 | sed 's/^/  /'
 
-echo "[6] 防闲置休眠 assertion（holding 时应有 caffeinate）"
-pmset -g assertions 2>/dev/null | grep -i caffeinate | sed 's/^/  /' || echo "  无 caffeinate assertion（当前非 holding 属正常）"
+echo "[6] 防闲置休眠 assertion（holding 时应有 emberd）"
+pmset -g assertions 2>/dev/null | grep -i 'emberd.*PreventUserIdleSystemSleep' | sed 's/^/  /' || echo "  无 emberd assertion（当前非 holding 属正常）"
 
 echo "[7] 合盖开关当前值"
 pmset -g 2>/dev/null | grep -iE '^[[:space:]]*SleepDisabled[[:space:]]' | sed 's/^/  /' || echo "  无法读到 SleepDisabled"
@@ -39,7 +39,8 @@ echo "MacBook 物理检查清单（需人工执行，mini 无盖无电池测不�
 echo "  A. 合盖不断活: 让一个 agent 跑长任务 -> 确认 ember status 为 Holding -> 合盖 ->"
 echo "     等 1 分钟 -> 开盖 -> 任务应仍在跑、ember 仍 Holding。"
 echo "  B. 断电合盖: 拔电源 + 合盖，重复 A，任务应不中断。"
-echo "  C. 干完就睡: 结束任务(lease release 或 agent 停止) -> 宽限后 Mac 应正常休眠。"
+echo "  C. 干完就睡: 结束任务(lease release 或 agent 停止) -> 保持结束后，用 pmset -g log 核对真实 Sleep 记录。"
+echo "     重复测试：1 小时到期、结束前开盖、插电、外接显示器；后三种不应触发主动休眠。"
 echo "  D. 低电放手: 临时把 config.toml battery_threshold 调到高于当前电量 ->"
 echo "     ember 应 Blocked + 通知 + 恢复休眠；调回后恢复。"
 echo "  E. 崩溃还原: kill -9 emberd -> 数秒内 pmset disablesleep 应回 0。"
