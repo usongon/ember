@@ -18,6 +18,19 @@ impl Home {
         self.0.join("Library/Application Support/ember")
     }
 
+    fn cli(&self, args: &[&str]) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_ember"))
+            .env("HOME", &self.0)
+            .env_remove("CODEX_HOME")
+            .env_remove("QODER_CONFIG_DIR")
+            .env_remove("EMBER_UI_LANGUAGE")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     fn hook(&self, tool: &str, bytes: &[u8]) -> Vec<u8> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ember"))
             .env("HOME", &self.0)
@@ -58,6 +71,41 @@ impl Drop for Home {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn diagnostics_distinguish_configured_hooks_from_enabled_presets() {
+    let f = Home::new();
+    let tools = ["antigravity", "codex", "qoder"];
+    for tool in tools {
+        f.cli(&["integrate", tool]);
+        let event = if tool == "antigravity" {
+            json!({"hookEventName":"PreInvocation", "conversationId":"diag-session"})
+        } else {
+            json!({"hook_event_name":"UserPromptSubmit", "session_id":"diag-session"})
+        };
+        f.event(tool, event);
+    }
+    for disabled in tools {
+        f.cli(&["config", "set", "--json", &json!({"disabled_presets":[disabled]}).to_string()]);
+        let status: Value = serde_json::from_str(&f.cli(&["integrate", "status", "--json"])).unwrap();
+        for tool in tools {
+            assert_eq!(status[tool]["installed"], true);
+            assert!(status[tool]["last_event_at"].is_string());
+            assert_eq!(status[tool]["preset_enabled"], tool != disabled, "{status}");
+        }
+        for args in [&["doctor"][..], &["integrate", "status"]] {
+            let text = f.cli(args);
+            let warnings = text.split_once("warnings:").expect(&text).1;
+            let ignored: Vec<_> = warnings.lines().filter(|line| line.contains("忽略")).collect();
+            assert_eq!(ignored.len(), 1, "{text}");
+            assert!(ignored[0].contains(disabled) && ignored[0].contains("disabled_presets"), "{text}");
+        }
+    }
+    f.cli(&["integrate", "qoder", "--remove"]);
+    assert!(!f.cli(&["doctor"]).contains("忽略"));
+    f.cli(&["integrate", "qoder"]);
+    assert!(f.cli(&["doctor"]).lines().any(|line| line.contains("qoder") && line.contains("忽略")));
 }
 
 #[test]
@@ -161,6 +209,7 @@ fn expires_with_configured_ttl_and_removal_is_scoped() {
     assert_eq!(states.len(), 1);
     assert!(!states[0].active);
     assert!(read_valid(&f.runtime(), now + Duration::hours(25), u32::MAX).is_empty());
+    assert!(emberd::hooks::read_for_activity(&f.runtime(), now + Duration::hours(25), u32::MAX, &[], |_| false).is_empty());
     assert_eq!(
         fs::read_dir(f.runtime().join("hooks/qoder"))
             .unwrap()

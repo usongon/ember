@@ -11,6 +11,7 @@
 "Automatic resumes at %@" = "%@ 恢复自动模式";
 "Automatic" = "自动";
 "Automatically detected tools" = "自动识别的工具";
+"When a tool is off, Ember skips its built-in session log rules and ignores its task events." = "关闭某个工具后，Ember 会停用它的内置会话日志规则，并忽略它上报的任务事件。";
 "Background service disconnected" = "后台服务未连接";
 "Background service is off" = "后台服务未启用";
 "Background service needs an update" = "后台服务需要更新";
@@ -30,6 +31,7 @@
 "Configured" = "已配置";
 "Connect" = "接入";
 "Connected tools report task activity directly to Ember. Choose Connect to update a tool’s user configuration." = "接入后，工具会直接告诉 Ember 任务状态。点击「接入」会更新该工具的个人配置。";
+"Connected · events ignored" = "已接入 · 忽略任务事件";
 "Connecting to background service" = "正在连接后台服务";
 "Copy" = "复制";
 "Couldn’t load settings. %@" = "无法读取设置。%@";

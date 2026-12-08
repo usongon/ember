@@ -37,6 +37,8 @@ pub struct Memory {
 
 pub struct Decision {
     pub hold: bool,
+    /// All previously working sources explicitly reported the end on this evaluation.
+    pub tasks_ended: bool,
     pub status: Status,
     pub reasons: Vec<Reason>,
     pub desired_disablesleep: bool,
@@ -46,7 +48,7 @@ pub struct Decision {
 }
 
 fn idle(warnings: Vec<String>) -> Decision {
-    Decision { hold: false, status: Status::Idle, reasons: vec![], desired_disablesleep: false, warnings, grace_until: None, blocked_reason: None }
+    Decision { hold: false, tasks_ended: false, status: Status::Idle, reasons: vec![], desired_disablesleep: false, warnings, grace_until: None, blocked_reason: None }
 }
 
 /// 优先级：电池 veto > 手动覆盖 > 证据 OR > grace。
@@ -99,7 +101,7 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
             mem.grace_until = None;
             mem.prev_working.clear();
             return Decision {
-                hold: true, status: Status::Holding,
+                hold: true, tasks_ended: false, status: Status::Holding,
                 reasons: vec![Reason { source: "manual".into(), tool: "ember".into(), task: "手动保持".into(), detail: String::new() }],
                 desired_disablesleep: protect_lid, warnings, grace_until: None, blocked_reason: None,
             };
@@ -118,7 +120,7 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
         mem.grace_until = None;
         mem.prev_working = working.iter().map(|r| r.source_id.clone()).collect();
         let reasons = working.iter().flat_map(|r| r.reasons.clone()).collect();
-        return Decision { hold: true, status: Status::Holding, reasons, desired_disablesleep: protect_lid, warnings, grace_until: None, blocked_reason: None };
+        return Decision { hold: true, tasks_ended: false, status: Status::Holding, reasons, desired_disablesleep: protect_lid, warnings, grace_until: None, blocked_reason: None };
     }
 
     // 4 无 Working：显式结束跳过 grace，沉默走 grace
@@ -129,7 +131,7 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
         if all_explicit {
             mem.prev_working.clear();
             mem.grace_until = None;
-            return idle(warnings);
+            return Decision { tasks_ended: true, ..idle(warnings) };
         }
         let grace = if inputs.on_closed_battery() { p.grace.min(Duration::from_secs(60)) } else { p.grace };
         let deadline = now.checked_add(grace);
@@ -142,7 +144,7 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
             mem.grace_until = None;
             return idle(warnings);
         }
-        return Decision { hold: true, status: Status::Grace, reasons: vec![], desired_disablesleep: protect_lid, warnings, grace_until: mem.grace_until, blocked_reason: None };
+        return Decision { hold: true, tasks_ended: false, status: Status::Grace, reasons: vec![], desired_disablesleep: protect_lid, warnings, grace_until: mem.grace_until, blocked_reason: None };
     }
     idle(warnings)
 }

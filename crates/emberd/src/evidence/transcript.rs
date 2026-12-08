@@ -3,14 +3,16 @@ use crate::hooks::HookState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
+    Claude,
+    WorkBuddy,
     Codex,
     Qoder,
     Antigravity,
@@ -19,20 +21,27 @@ pub(super) enum Format {
 impl Format {
     pub fn for_directory(path: &Path) -> Option<Self> {
         path.ancestors().find_map(|dir| {
-            if dir.ends_with(".codex/sessions") {
+            if dir.ends_with(".claude/projects") {
+                Some(Self::Claude)
+            } else if dir.ends_with(".codebuddy/projects") {
+                Some(Self::WorkBuddy)
+            } else if dir.ends_with(".codex/sessions") {
                 Some(Self::Codex)
             } else if dir.ends_with(".qoder/projects") {
                 Some(Self::Qoder)
-            } else if dir.ends_with(".gemini/antigravity/brain")
-                || dir.ends_with(".gemini/antigravity-cli/brain")
-                || dir.ends_with(".gemini/antigravity-ide/brain")
-            {
+            } else if antigravity_brain(dir) {
                 Some(Self::Antigravity)
             } else {
                 None
             }
         })
     }
+}
+
+pub(super) fn antigravity_brain(dir: &Path) -> bool {
+    dir.ends_with(".gemini/antigravity/brain")
+        || dir.ends_with(".gemini/antigravity-cli/brain")
+        || dir.ends_with(".gemini/antigravity-ide/brain")
 }
 
 #[derive(Deserialize)]
@@ -43,26 +52,110 @@ struct Record<'a> {
     session: Option<&'a str>,
     #[serde(rename = "isMeta", default)]
     meta: bool,
-    timestamp: Option<serde_json::Value>,
+    #[serde(rename = "isSidechain", default)]
+    sidechain: bool,
+    subtype: Option<&'a str>,
+    task_id: Option<&'a str>,
+    status: Option<&'a str>,
     #[serde(borrow)]
-    payload: Option<Payload<'a>>,
+    origin: Option<Origin<'a>>,
+    #[serde(borrow)]
+    attachment: Option<&'a serde_json::value::RawValue>,
+    #[serde(rename = "toolUseResult", borrow)]
+    tool_result: Option<&'a serde_json::value::RawValue>,
+    timestamp: Option<serde_json::Value>,
     #[serde(borrow)]
     message: Option<Message<'a>>,
 }
 
 #[derive(Deserialize)]
-struct Payload<'a> {
+struct Origin<'a> {
+    kind: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueuedNotification<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    command_mode: Option<&'a str>,
+    #[serde(borrow)]
+    prompt: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    origin: Option<Origin<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexRecord<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    ordinal: Option<u64>,
+    timestamp: Option<serde_json::Value>,
+    #[serde(borrow)]
+    payload: Option<CodexPayload<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayload<'a> {
     #[serde(rename = "type")]
     kind: Option<&'a str>,
     id: Option<&'a str>,
     turn_id: Option<&'a str>,
     parent_thread_id: Option<&'a str>,
+    subagent_history_start_ordinal: Option<u64>,
     source: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct Message<'a> {
     stop_reason: Option<&'a str>,
+    #[serde(borrow)]
+    content: Option<&'a serde_json::value::RawValue>,
+}
+
+// WorkBuddy stores its native model items in projects/<project>/<id>.jsonl.
+// Project only lifecycle fields from the shell result's provider metadata.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuddyRow<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    session_id: Option<&'a str>,
+    role: Option<&'a str>,
+    name: Option<&'a str>,
+    call_id: Option<&'a str>,
+    status: Option<&'a str>,
+    source: Option<&'a str>,
+    stop_reason: Option<&'a str>,
+    #[serde(borrow)]
+    content: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    provider_data: Option<BuddyProvider<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuddyProvider<'a> {
+    #[serde(borrow)]
+    tool_result: Option<&'a serde_json::value::RawValue>,
+    #[serde(default)]
+    is_meta: bool,
+    #[serde(default)]
+    background_task_notification: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuddyToolResult<'a> {
+    #[serde(borrow)]
+    background_task: Option<BuddyTask<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuddyTask<'a> {
+    task_id: &'a str,
+    status: &'a str,
 }
 
 // Qoder records tool results as user-role messages too. Only project the
@@ -149,7 +242,14 @@ struct Boundary {
 pub(super) struct Transcript {
     id: Option<String>,
     parent: Option<String>,
-    pending_tasks: HashSet<String>,
+    codex_history_start: Option<u64>,
+    // Older tasks can keep a planner reply open, but their output cannot
+    // renew a later turn that is waiting for input or approval.
+    pending_tasks: HashMap<String, bool>,
+    cli_tasks: super::cli_tasks::CliTasks,
+    qoder_parent_boundary: Option<Boundary>,
+    qoder_parent_closed: bool,
+    qoder_child_origin: Option<Boundary>,
     activity: Activity,
     inode: u64,
     size: u64,
@@ -180,6 +280,44 @@ impl Transcript {
 
     pub fn active(&self) -> bool {
         !matches!(self.activity, Activity::Finished | Activity::MetadataOnly)
+    }
+
+    pub fn owns_output(&self, task: &str) -> bool {
+        self.pending_tasks.get(task) == Some(&true)
+    }
+
+    pub fn has_current_tasks(&self) -> bool {
+        self.pending_tasks.values().any(|current| *current)
+    }
+
+    pub fn owns_output_path(&self, format: Format, task: &str, output: &Path) -> bool {
+        self.owns_output(task) && (format != Format::Qoder || self.cli_tasks.qoder_paths.get(task).is_some_and(|(path, _)| path == output))
+    }
+
+    pub fn qoder_outputs(&self) -> impl Iterator<Item = (&Path, &str)> {
+        self.cli_tasks.qoder_paths.iter().filter(|(task, _)| self.owns_output(task))
+            .map(|(task, (path, _))| (path.as_path(), task.as_str()))
+    }
+
+    pub fn qoder_launch_at(&self, task: &str) -> Option<DateTime<Utc>> {
+        let launch = self.cli_tasks.qoder_paths.get(task)?.1?;
+        let origin = self.qoder_child_origin.as_ref()?.after?;
+        (origin <= launch && Some(launch) <= self.scanned_at).then_some(origin)
+    }
+
+    pub fn allows_qoder_child(&self, launch: Option<DateTime<Utc>>) -> bool {
+        !self.qoder_parent_closed && self.qoder_parent_boundary.as_ref().and_then(|b| b.after)
+            .zip(launch).is_some_and(|(boundary, origin)| boundary <= origin)
+    }
+
+    fn antigravity_task<'a>(&self, receipt: &'a str) -> Option<&'a str> {
+        let task = match receipt.split_once('/') {
+            Some((session, task)) if self.id() == Some(session) => task,
+            Some(_) => return None,
+            None => receipt,
+        };
+        let number = task.strip_prefix("task-")?;
+        (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(task)
     }
 
     fn later(&self, b: &Boundary, hook: &HookState) -> bool {
@@ -223,6 +361,7 @@ impl Transcript {
         match (row.source, row.kind, row.status) {
             (Some("USER_EXPLICIT") | None, "USER_INPUT", Some("DONE") | None) => {
                 // Another prompt can arrive while a previously launched command is still running.
+                self.pending_tasks.values_mut().for_each(|current| *current = false);
                 self.activity = Activity::Working;
                 self.start = Some(self.boundary(row.timestamp.as_ref(), None));
                 self.end = None;
@@ -242,7 +381,7 @@ impl Transcript {
                     .find_map(|field| field.strip_prefix("sender="))
                     .filter(|id| !id.is_empty());
                 if let Some(sender) = sender {
-                    self.pending_tasks.remove(sender);
+                    self.pending_tasks.remove(self.antigravity_task(sender).unwrap_or(sender));
                     // The launch envelope identifies a worker's parent. Later replies can
                     // come from children or peers and must never change that relationship.
                     if matches!(self.activity, Activity::Unknown | Activity::MetadataOnly)
@@ -257,11 +396,16 @@ impl Transcript {
                 self.activity = Activity::Working;
             }
             (Some("MODEL"), "GENERIC", Some("RUNNING")) => {
-                if let Some(id) = content
-                    .split_once("task id:")
-                    .and_then(|(_, rest)| rest.split_ascii_whitespace().next())
-                {
-                    self.pending_tasks.insert(id.to_owned());
+                // The launch row can quote a command before its native receipt.
+                let receipt = content.lines().rev().find_map(|line| {
+                    line.trim().strip_prefix("Tool is running as a background task with task id: ")
+                        .and_then(|rest| rest.split_ascii_whitespace().next())
+                });
+                if let Some(id) = receipt.or_else(|| content.split_once("task id:")
+                    .and_then(|(_, rest)| rest.split_ascii_whitespace().next())) {
+                    let task = self.antigravity_task(id);
+                    let current = self.pending_tasks.entry(task.unwrap_or(id).to_owned()).or_default();
+                    *current |= task.is_some() && receipt.is_some();
                 }
                 self.activity = Activity::Working;
             }
@@ -288,17 +432,68 @@ impl Transcript {
 
     fn observe(&mut self, format: Format, line: &[u8]) -> serde_json::Result<()> {
         match format {
+            Format::WorkBuddy => {
+                let row: BuddyRow = serde_json::from_slice(line)?;
+                match row.kind {
+                    "session-meta" => {
+                        if let Some(id) = row.session_id {
+                            self.id = Some(id.to_owned());
+                        }
+                        if self.activity == Activity::Unknown { self.activity = Activity::MetadataOnly; }
+                    }
+                    "message" if row.role == Some("user") && row.provider_data.as_ref().is_some_and(|p| p.background_task_notification) => {
+                        super::cli_tasks::retire_notification(row.content, &mut self.pending_tasks);
+                    }
+                    "message" if row.role == Some("user") && !row.provider_data.as_ref().is_some_and(|p| p.is_meta) => {
+                        self.cli_tasks.calls.clear();
+                        self.pending_tasks.clear();
+                        self.activity = Activity::Working;
+                    }
+                    "acp-terminal-state" | "turn-metrics" if row.source != Some("background-task") => {
+                        self.cli_tasks.calls.clear();
+                        if row.kind == "acp-terminal-state" && row.stop_reason != Some("end_turn") {
+                            self.pending_tasks.clear();
+                        }
+                        self.activity = Activity::Finished;
+                    }
+                    "function_call" if self.activity != Activity::Finished => {
+                        self.activity = Activity::Working;
+                        if matches!(row.name, Some("Bash" | "PowerShell")) && let Some(id) = row.call_id {
+                            self.cli_tasks.calls.insert(id.to_owned(), super::cli_tasks::ShellCall::Launch);
+                        }
+                    }
+                    "function_call_result" if row.status == Some("completed")
+                        && matches!(row.name, Some("Bash" | "PowerShell"))
+                        && row.call_id.is_some_and(|id| self.cli_tasks.calls.remove(id).is_some()) => {
+                        let task = row.provider_data.and_then(|data| data.tool_result)
+                            .and_then(|raw| serde_json::from_str::<BuddyToolResult>(raw.get()).ok())
+                            .and_then(|result| result.background_task);
+                        if let Some(task) = task.filter(|task| task.status == "running" && super::cli_tasks::buddy_task_id(task.task_id)) {
+                            self.pending_tasks.insert(task.task_id.to_owned(), true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Format::Codex => {
-                let row: Record = serde_json::from_slice(line)?;
+                let row: CodexRecord = serde_json::from_slice(line)?;
+                // A paginated fork can contain copied parent turns before the
+                // first ordinal assigned to the child's own history.
+                if self.codex_history_start.is_some_and(|start| row.ordinal.is_none_or(|n| n < start)) {
+                    return Ok(());
+                }
                 let Some(payload) = row.payload else {
                     return Ok(());
                 };
                 match row.kind {
-                    "session_meta" => {
+                    // Both legacy and paginated forks can copy ancestor headers
+                    // after the rollout's canonical first header.
+                    "session_meta" if self.id.is_none() => {
                         if self.activity == Activity::Unknown {
                             self.activity = Activity::MetadataOnly;
                         }
                         self.id = payload.id.map(str::to_owned);
+                        self.codex_history_start = payload.subagent_history_start_ordinal;
                         self.parent = payload
                             .source
                             .as_ref()
@@ -358,24 +553,45 @@ impl Transcript {
                     _ => {}
                 }
             }
-            Format::Qoder => {
+            Format::Claude | Format::Qoder => {
                 let row: Record = serde_json::from_slice(line)?;
                 if self.id.is_none() {
                     self.id = row.session.map(str::to_owned);
                 }
+                if row.session.is_some() && row.session != self.id() { return Ok(()); }
                 match row.kind {
+                    "attachment" => {
+                        if let Some(attachment) = row.attachment.and_then(|raw| serde_json::from_str::<QueuedNotification>(raw.get()).ok())
+                            && attachment.kind == "queued_command" && (attachment.command_mode == Some("task-notification")
+                                || attachment.origin.is_some_and(|origin| origin.kind == Some("task-notification"))) {
+                            super::cli_tasks::retire_notification(attachment.prompt, &mut self.pending_tasks);
+                        }
+                    }
+                    "user" if row.origin.as_ref().is_some_and(|origin| origin.kind == Some("task-notification")) => {
+                        super::cli_tasks::retire_notification(row.message.as_ref().and_then(|m| m.content), &mut self.pending_tasks);
+                    }
                     "user" if !row.meta && row.message.is_some() => {
                         if is_user_prompt(line) {
                             self.start = Some(self.boundary(row.timestamp.as_ref(), None));
+                            if format == Format::Qoder {
+                                self.qoder_parent_boundary = Some(self.boundary(row.timestamp.as_ref(), None));
+                                self.qoder_parent_closed = false;
+                                if row.sidechain && self.qoder_child_origin.is_none() {
+                                    self.qoder_child_origin = Some(self.boundary(row.timestamp.as_ref(), None));
+                                }
+                            }
                             self.end = None;
+                            self.pending_tasks.clear();
+                            self.cli_tasks.qoder_paths.clear();
+                            self.cli_tasks.calls.clear();
                         }
                         self.activity = Activity::Working;
                     }
                     "assistant" => {
-                        if let Some(message) = row.message {
+                        if let Some(message) = &row.message {
                             self.activity = match message.stop_reason {
                                 Some("end_turn" | "stop_sequence") => {
-                                    self.end = Some(self.boundary(row.timestamp.as_ref(), None));
+                                    self.end = self.pending_tasks.is_empty().then(|| self.boundary(row.timestamp.as_ref(), None));
                                     Activity::Finished
                                 }
                                 _ => Activity::Working,
@@ -385,6 +601,13 @@ impl Transcript {
                     "result" => {
                         self.activity = Activity::Finished;
                         self.end = Some(self.boundary(row.timestamp.as_ref(), None));
+                        if format == Format::Qoder { self.qoder_parent_closed = true; }
+                        self.pending_tasks.clear();
+                    }
+                    "system" if matches!(row.subtype, Some("task_notification" | "task_updated"))
+                        && matches!(row.status, Some("completed" | "failed" | "stopped" | "killed"))
+                        && let Some(id) = row.task_id => {
+                            self.pending_tasks.remove(id);
                     }
                     "active-leaf"
                     | "last-prompt"
@@ -396,6 +619,14 @@ impl Transcript {
                         self.activity = Activity::MetadataOnly
                     }
                     _ => {}
+                }
+                if self.activity == Activity::Finished {
+                    self.cli_tasks.calls.clear();
+                } else if row.session.is_some() && !row.meta && matches!(row.kind, "user" | "assistant") {
+                    let time = row.timestamp.as_ref().and_then(|value| value.as_str())
+                        .and_then(|time| time.parse::<DateTime<Utc>>().ok());
+                    self.cli_tasks.observe_call(format, row.kind, row.message.and_then(|m| m.content),
+                        row.tool_result, &mut self.pending_tasks, time);
                 }
             }
             Format::Antigravity => self.observe_antigravity(serde_json::from_slice(line)?),
@@ -416,12 +647,20 @@ impl Transcript {
             self.scanned_at = Some(now);
             return Ok(());
         }
-        let mut file = File::open(path)?;
+        let mut file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || opened.ino() != meta.ino() || opened.dev() != meta.dev() {
+            return Err(io::Error::other("transcript replaced during indexing"));
+        }
         if self.inode != meta.ino() || size <= self.size {
             *self = Self::default();
         }
         if format == Format::Antigravity && self.id.is_none() {
             self.id = antigravity_id(path).map(str::to_owned);
+        }
+        if format == Format::WorkBuddy && self.id.is_none() {
+            self.id = path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned);
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file.take(size - self.offset));
@@ -438,6 +677,15 @@ impl Transcript {
             self.offset += n as u64;
         }
         self.inode = meta.ino();
+        let sidechain_owner = (format == Format::Qoder && path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "subagents")
+            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.starts_with("agent-")))
+            .then(|| path.ancestors().nth(2)?.file_name()?.to_str()).flatten();
+        if matches!(format, Format::Claude | Format::Qoder | Format::WorkBuddy)
+            && sidechain_owner.or_else(|| path.file_stem().and_then(|stem| stem.to_str())) != self.id() {
+            self.pending_tasks.clear();
+            self.cli_tasks.calls.clear();
+            self.cli_tasks.qoder_paths.clear();
+        }
         self.size = size;
         self.modified = Some(modified);
         self.scanned_at = Some(now);
@@ -449,6 +697,49 @@ impl Transcript {
 pub(super) struct Transcripts(HashMap<PathBuf, Transcript>);
 
 impl Transcripts {
+    pub fn known_qoder_owners(&self, output: &Path) -> Vec<PathBuf> {
+        self.0.iter().filter(|(_, log)| log.qoder_outputs().any(|(p, _)| p == output))
+            .map(|(path, _)| path.clone()).collect()
+    }
+
+    /// Receipt hints can be historical, duplicated or from an earlier turn.
+    /// Reconcile them against the current indexed transcript and parent turn.
+    pub fn qoder_owner(
+        &mut self,
+        candidates: Vec<PathBuf>,
+        base: &Path,
+        files: &super::history::FileIndex,
+        output: &Path,
+        task: &str,
+        now: DateTime<Utc>,
+        retained: &mut HashSet<PathBuf>,
+    ) -> Result<Option<PathBuf>, ()> {
+        let mut owner = None;
+        for path in candidates {
+            if owner.as_ref() == Some(&path) { continue; }
+            let Some(meta) = files.metadata(&path) else { continue };
+            if !super::qoder_receipts::owned_primary(base, &path, meta).map_err(|_| ())? { continue; }
+            retained.insert(path.clone());
+            let log = self.inspect(Format::Qoder, &path, meta, now).ok_or(())?;
+            if !log.owns_output_path(Format::Qoder, task, output) { continue; }
+            if let Some(parent) = super::qoder_receipts::sidechain_parent(base, &path) {
+                let launch = log.qoder_launch_at(task);
+                let Some(meta) = files.metadata(&parent) else { continue };
+                if !super::qoder_receipts::owned_primary(base, &parent, meta).map_err(|_| ())? { continue; }
+                retained.insert(parent.clone());
+                let log = self.inspect(Format::Qoder, &parent, meta, now).ok_or(())?;
+                if !log.allows_qoder_child(launch) { continue; }
+            }
+            if owner.is_some() { return Ok(None); }
+            owner = Some(path);
+        }
+        Ok(owner)
+    }
+
+    pub fn parent_supersedes(&self, path: &Path, hook: &HookState) -> bool {
+        self.0.get(path).is_some_and(|parent| parent.supersedes(hook))
+    }
+
     /// Unrecognized formats retain mtime-based protection.
     pub fn inspect(
         &mut self,
@@ -457,6 +748,11 @@ impl Transcripts {
         meta: &Metadata,
         now: DateTime<Utc>,
     ) -> Option<&Transcript> {
+        if matches!(format, Format::Claude | Format::WorkBuddy)
+            && !super::cli_tasks::is_session_log(format, path) {
+            // Retain the configured freshness rule without reading auxiliary data.
+            return Some(self.0.entry(path.to_owned()).or_default());
+        }
         let log = self.0.entry(path.to_owned()).or_default();
         if log.refresh(format, path, meta, now).is_err() {
             self.0.remove(path);
@@ -503,7 +799,7 @@ impl Transcripts {
                     .is_some_and(|stem| {
                         stem == id || stem.strip_suffix(&id).is_some_and(|s| s.ends_with('-'))
                     }),
-                Format::Qoder => false,
+                Format::Claude | Format::Qoder | Format::WorkBuddy => false,
             });
             let Some(file) = path.and_then(|p| File::open(p).ok()) else {
                 continue;

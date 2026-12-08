@@ -110,6 +110,7 @@ pub struct FileSource {
     previous_sessions: BTreeSet<(String, String)>,
     // Keep a superseded observation retired even after its transcript ages out.
     superseded: BTreeMap<(String, String), DateTime<Utc>>,
+    cutoff_excluded: bool,
     had_events: bool,
     last_count_at: Option<DateTime<Utc>>,
 }
@@ -129,7 +130,62 @@ impl FileSource {
     }
 
     fn with_history(history: History) -> Self {
-        Self { history, evaluated_revision: None, unreadable_revision: None, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), superseded: BTreeMap::new(), had_events: false, last_count_at: None }
+        Self { history, evaluated_revision: None, unreadable_revision: None, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), superseded: BTreeMap::new(), cutoff_excluded: false, had_events: false, last_count_at: None }
+    }
+
+    pub fn cutoff_excluded_active(&self) -> bool { self.cutoff_excluded }
+
+    /// Keep an expired Stop only while the configured transcript can still
+    /// attribute output to that stopped turn. Lookup is by session identity.
+    pub fn pending_background_stop(&mut self, now: DateTime<Utc>, stop: &HookState) -> bool {
+        let format = match stop.tool.as_str() {
+            "antigravity" => Format::Antigravity,
+            "qoder" => Format::Qoder,
+            _ => return false,
+        };
+        if stop.active { return false; }
+        let index = self.history.read();
+        let mut configured = false;
+        for (primary, rule) in self.history.rules.iter().enumerate() {
+            if rule.format != Some(format)
+                || !(rule.lookup_sessions || super::background::is_antigravity_primary(rule)) { continue; }
+            configured = true;
+            if let Some(files) = index.get(primary) {
+                if !files.complete { return true; }
+                let fixed = (format == Format::Antigravity)
+                    .then(|| rule.base.join(&stop.session_id).join(".system_generated/logs/transcript.jsonl"));
+                for path in fixed.iter().chain(files.session_files(&stop.session_id)) {
+                    if let Some(meta) = files.metadata(path) {
+                        if format == Format::Qoder {
+                            match super::qoder_receipts::owned_primary(&rule.base, path, meta) {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(_) => return true,
+                            }
+                        }
+                        let Some(log) = self.transcripts.inspect(format, path, meta, now) else { return true };
+                        if log.id() != Some(stop.session_id.as_str()) || !log.has_current_tasks()
+                            || log.supersedes(stop) { continue; }
+                        if format == Format::Qoder
+                            && let Some(parent) = super::qoder_receipts::sidechain_parent(&rule.base, path) {
+                            let times: Vec<_> = log.qoder_outputs().map(|(_, task)| log.qoder_launch_at(task)).collect();
+                            let Some(meta) = files.metadata(&parent) else { continue };
+                            match super::qoder_receipts::owned_primary(&rule.base, &parent, meta) {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(_) => return true,
+                            }
+                            let Some(main) = self.transcripts.inspect(format, &parent, meta, now) else { return true };
+                            if main.supersedes(stop) || !times.into_iter().any(|launch| main.allows_qoder_child(launch)) { continue; }
+                        }
+                        return true;
+                    }
+                }
+            } else {
+                return true; // Initial baseline is still being built.
+            }
+        }
+        configured && self.history.revision().is_none()
     }
 
     pub fn reset_sleep_check(&mut self) { self.history.reset_sleep_check(); }
@@ -202,6 +258,9 @@ impl FileSource {
         });
         let mut ended = BTreeSet::new();
         let now_sys: SystemTime = now.into();
+        let stale_hook_labels: BTreeSet<_> = event_by_session.iter().filter_map(|(&(label, _), event)| {
+            (event.active && progress_since.is_some_and(|since| event.observed_at < since)).then_some(label)
+        }).collect();
         let need_count = progress_since.is_some() || !event_by_session.is_empty() || self.had_events || self.cached_agents.is_empty() || self.last_count_at
             .map(|t| (now - t).num_seconds() >= COUNT_INTERVAL_SECS).unwrap_or(true);
         self.had_events = !event_by_session.is_empty();
@@ -214,13 +273,60 @@ impl FileSource {
         let revision = self.history.revision();
         self.evaluated_revision = revision.filter(|_| index.iter().all(|i| i.complete));
         self.unreadable_revision = None;
-        for (rule, files) in self.history.rules.iter().zip(index.iter()) {
-            let format = rule.format;
-            for (f, meta, mtime) in files.fresh(now_sys, rule.window) {
+        self.cutoff_excluded = false;
+        let mut fresh_qoder_output = false;
+        for (indexed_rule, files) in self.history.rules.iter().zip(index.iter()) {
+            let rule = indexed_rule.output_for.map_or(indexed_rule, |i| &self.history.rules[i]);
+            // A current hook owns its own lifetime. Its background heartbeat
+            // uses the stall window; standalone file evidence uses the rule's TTL.
+            let hook_window = progress_since.filter(|_| indexed_rule.output_for.is_some()
+                && stale_hook_labels.contains(agent_label(&rule.base.to_string_lossy())))
+                .and_then(|since| (now - since).to_std().ok());
+            let window = hook_window.map_or(rule.window, |w| w.max(rule.window));
+            for (evidence, evidence_meta, mtime) in files.fresh(now_sys, window) {
+                let (f, meta, output_task) = if let Some(i) = indexed_rule.output_for {
+                    if evidence_meta.len() == 0 { continue; }
+                    let direct = super::background::primary_for(rule, evidence);
+                    let (primary, task) = if rule.format == Some(Format::Qoder) {
+                        let Some(task) = evidence.file_stem().and_then(|id| id.to_str())
+                            .filter(|id| super::cli_tasks::shell_task_id(id)) else { continue };
+                        fresh_qoder_output = true;
+                        let mut candidates = self.transcripts.known_qoder_owners(evidence);
+                        candidates.extend(direct.map(|(p, _)| p));
+                        let mut resolve = |paths| self.transcripts.qoder_owner(paths, &rule.base, &index[i], evidence, task, now, &mut recent);
+                        let owner = resolve(candidates).and_then(|owner| match owner {
+                            Some(path) => Ok(Some(path)),
+                            None => resolve(self.history.qoder_owners(rule, &index[i], evidence)?),
+                        });
+                        match owner {
+                            Ok(Some(path)) => (path, task),
+                            Ok(None) => continue,
+                            Err(()) => {
+                                self.evaluated_revision = None;
+                                self.unreadable_revision = revision;
+                                continue;
+                            }
+                        }
+                    } else {
+                        let Some(owner) = direct else { continue };
+                        owner
+                    };
+                    let Some((f, meta)) = index[i].entry(&primary) else { continue };
+                    (f, meta, Some(task))
+                } else {
+                    (evidence, evidence_meta, None)
+                };
                 let has_progress = progress_since.is_none_or(|cutoff| mtime >= SystemTime::from(cutoff));
                 let name = agent_label(&f.display().to_string()).to_string();
+                let parent_restart = (output_task.is_some() && rule.format == Some(Format::Qoder))
+                    .then(|| super::qoder_receipts::sidechain_parent(&rule.base, f)).flatten()
+                    .and_then(|parent| {
+                        let id = parent.file_stem()?.to_str()?;
+                        let hook = event_by_session.get(&("Qoder", id))?;
+                        Some(!hook.active && self.transcripts.parent_supersedes(&parent, hook))
+                    }).unwrap_or(false);
                 let mut parsed = None;
-                if let Some(format) = format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
+                if let Some(format) = rule.format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
                     if need_count { recent.insert(f.clone()); }
                     let Some(log) = self.transcripts.inspect(format, f, meta, now) else {
                         self.evaluated_revision = None;
@@ -232,24 +338,31 @@ impl FileSource {
                     if log.id().is_none() && event_by_session.keys().any(|(label, _)| *label == name) { continue; }
                     parsed = Some(log);
                 }
+                let output_progress = output_task.is_some_and(|task| parsed.is_some_and(|log| log.owns_output(task)));
+                if output_task.is_some() && !output_progress { continue; }
                 let session = parsed.and_then(|log| log.id()).map(str::to_owned).unwrap_or_else(|| f.to_string_lossy().into_owned());
                 let key = (name, session);
                 if let Some(event) = event_by_session.get(&(key.0.as_str(), key.1.as_str())) {
                     if let Some(log) = parsed {
-                        if log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
+                        if parent_restart || log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
                         if !self.superseded.contains_key(&key) {
-                            if event.active && log.active() && has_progress { renewed_hooks.insert(key); }
+                            if event.active && (output_progress || log.active()) && has_progress { renewed_hooks.insert(key); }
                             continue;
                         }
-                        if log.finished(event) { ended.insert(key); continue; }
+                        if !output_progress && log.finished(event) { ended.insert(key); continue; }
                     } else {
                         continue;
                     }
                 }
-                if !has_progress || parsed.is_some_and(|log| !log.active()) { continue; }
+                if (!output_progress && parsed.is_some_and(|log| !log.active()))
+                    || now_sys.duration_since(mtime).is_ok_and(|age| age > rule.window) { continue; }
+                if !has_progress {
+                    self.cutoff_excluded |= self.previous_sessions.contains(&key);
+                    continue;
+                }
                 working = true;
                 if reasons.is_empty() {
-                    reasons.push(Reason { source: "file".into(), tool: key.0.clone(), task: f.strip_prefix(&rule.base).unwrap_or(f).display().to_string(), detail: f.display().to_string() });
+                    reasons.push(Reason { source: "file".into(), tool: key.0.clone(), task: f.strip_prefix(&rule.base).unwrap_or(f).display().to_string(), detail: evidence.display().to_string() });
                 }
                 if need_count {
                     sessions.insert(key);
@@ -259,11 +372,15 @@ impl FileSource {
             }
             if !need_count && working { break; }
         }
+        if need_count && !fresh_qoder_output { self.history.suspend_qoder_receipts(); }
         for (&(label, id), event) in &event_by_session {
             let key = (label.to_owned(), id.to_owned());
             if self.superseded.contains_key(&key) { continue; }
             if event.active {
-                if progress_since.is_some_and(|cutoff| event.observed_at < cutoff) && !renewed_hooks.contains(&key) { continue; }
+                if progress_since.is_some_and(|cutoff| event.observed_at < cutoff) && !renewed_hooks.contains(&key) {
+                    self.cutoff_excluded |= self.previous_sessions.contains(&key);
+                    continue;
+                }
                 working = true;
                 sessions.insert(key);
                 if reasons.is_empty() {
@@ -283,7 +400,7 @@ impl FileSource {
             });
             let parents = |format, tool| {
                 let stale = self.history.rules.iter().zip(index.iter())
-                    .filter(move |(rule, _)| rule.format == Some(format))
+                    .filter(move |(rule, _)| rule.output_for.is_none() && rule.format == Some(format))
                     .flat_map(|(rule, files)| files.older(now_sys, rule.window));
                 self.transcripts.parents(format, stale, active_ids(tool))
             };
@@ -350,6 +467,120 @@ mod tests {
         hook.observed_at = now;
         assert!(!tick(&mut source, &hook).working, "Stop retires matching log");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_background_output_renews_only_its_linked_current_turn() {
+        use serde_json::json;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let now = Utc::now();
+        let old = now - chrono::Duration::minutes(18);
+        let cutoff = now - chrono::Duration::minutes(5);
+        for app in ["antigravity-cli", "antigravity", "antigravity-ide"] {
+            let brain = root.join(".gemini").join(app).join("brain");
+            let generated = brain.join("chat/.system_generated");
+            fs::create_dir_all(generated.join("logs")).unwrap();
+            let tasks = generated.join("tasks");
+            fs::create_dir(&tasks).unwrap();
+            let primary = generated.join("logs/transcript.jsonl");
+            let rule = FileRule {
+                glob: format!("{}/*/.system_generated/logs/transcript.jsonl", brain.display()),
+                freshness_window_secs: 180,
+            };
+            let prompt = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE"});
+            let launch = json!({"type":"GENERIC","source":"MODEL","status":"RUNNING",
+                "content":"Starting command\nTool is running as a background task with task id: chat/task-1461"});
+            let write_primary = |rows: &[&serde_json::Value]| {
+                let replacement = primary.with_extension("tmp");
+                fs::write(&replacement, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+                fs::File::open(&replacement).unwrap().set_modified(old.into()).unwrap();
+                fs::rename(replacement, &primary).unwrap();
+            };
+            write_primary(&[&prompt, &launch]);
+            let hook = HookState { tool: "antigravity".into(), session_id: "chat".into(), active: true,
+                turn_id: None, observed_at: now - chrono::Duration::minutes(6) };
+            let mut source = FileSource::new(vec![rule.clone()]);
+            let tick = |src: &mut FileSource, events: &[HookState]| src.evaluate_with_cutoff(now, events, Some(cutoff));
+            let active = std::slice::from_ref(&hook);
+            let output = tasks.join("task-1461.log");
+            let write = |path: &Path, time: DateTime<Utc>| {
+                fs::write(path, "Status: RUNNING 6m2s").unwrap();
+                fs::File::open(path).unwrap().set_modified(time.into()).unwrap();
+            };
+            write(&tasks.join("task-87.log"), now);
+            write(&tasks.join("debug.log"), now);
+            let other = brain.join("other/.system_generated/tasks");
+            fs::create_dir_all(&other).unwrap();
+            write(&other.join("task-1461.log"), now);
+            assert!(!tick(&mut source, active).working, "{app}: unrelated output or approval stall");
+            symlink(other.join("task-1461.log"), &output).unwrap();
+            assert!(!tick(&mut source, active).working, "{app}: symlink");
+            fs::remove_file(&output).unwrap();
+            write(&output, old);
+            assert!(!tick(&mut source, active).working, "{app}: stale output");
+            write(&output, now - chrono::Duration::minutes(4));
+            assert!(tick(&mut source, active).working, "{app}: a valid hook uses the stall window");
+            assert!(!tick(&mut source, &[]).working, "{app}: standalone output uses the preset window");
+            write(&output, now);
+            assert_eq!(tick(&mut source, active).agents, [("Antigravity".into(), 1)], "{app}: linked output");
+            assert_eq!(tick(&mut FileSource::new(vec![rule.clone()]), &[]).agents,
+                [("Antigravity".into(), 1)], "{app}: cold start after hook expiry");
+            let stopped = HookState {active: false, observed_at: now, ..hook};
+            assert!(!tick(&mut source, &[stopped]).working, "{app}: Stop");
+            let saved = generated.join("saved");
+            fs::rename(&tasks, &saved).unwrap();
+            symlink(&other, &tasks).unwrap();
+            assert!(!tick(&mut source, &[]).working, "{app}: symlinked task directory");
+            fs::remove_file(&tasks).unwrap();
+            fs::rename(&saved, &tasks).unwrap();
+            write_primary(&[&prompt, &launch, &prompt]);
+            assert!(!tick(&mut source, &[]).working, "{app}: prior turn's output");
+            let callback = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE",
+                "content":"[Message] timestamp=now sender=chat/task-1461 priority=1 content=done"});
+            write_primary(&[&prompt, &launch, &callback]);
+            assert!(!tick(&mut source, &[]).working, "{app}: completed task");
+            let generic = json!({"type":"GENERIC","source":"MODEL","status":"RUNNING",
+                "content":"some log that mentions task id: chat/task-1461"});
+            write_primary(&[&prompt, &generic]);
+            assert!(!tick(&mut source, &[]).working, "{app}: no native launch receipt");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn final_sleep_check_observes_output_appended_after_an_idle_evaluation() {
+        use std::fs;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let brain = root.join(".gemini/antigravity-cli/brain");
+        let generated = brain.join("c/.system_generated");
+        fs::create_dir_all(generated.join("logs")).unwrap();
+        fs::create_dir(generated.join("tasks")).unwrap();
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::minutes(5);
+        let old = now - chrono::Duration::minutes(20);
+        let primary = generated.join("logs/transcript.jsonl");
+        fs::write(&primary, r#"{"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Tool is running as a background task with task id: c/task-7"}"#).unwrap();
+        fs::File::open(primary).unwrap().set_modified(old.into()).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let rule = FileRule { glob: brain.join("*/.system_generated/logs/transcript.jsonl").display().to_string(),
+            freshness_window_secs: 180 };
+        let mut source = FileSource::watching_with_callback(vec![rule], move |checked| {
+            let _ = send.send(checked);
+        });
+        let timeout = Duration::from_secs(12);
+        assert!(!receive.recv_timeout(timeout).unwrap());
+        assert!(!source.evaluate_with_cutoff(now, &[], Some(cutoff)).working);
+        let output = generated.join("tasks/task-7.log");
+        fs::write(&output, "progress").unwrap();
+        fs::File::open(output).unwrap().set_modified(now.into()).unwrap();
+        assert!(!source.refresh_for_sleep());
+        while !receive.recv_timeout(timeout).unwrap() {}
+        assert!(source.refresh_for_sleep());
+        assert!(source.evaluate_with_cutoff(now, &[], Some(cutoff)).working);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -772,6 +1003,77 @@ mod tests {
         let report = FileSource::new(vec![rule]).evaluate(now);
         assert!(report.working);
         assert_eq!(report.agents, [("Antigravity".into(), 2)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_forked_worker_progress_survives_its_parents_stop_and_cutoff() {
+        use std::fs;
+        use std::io::Write;
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::minutes(5);
+        let started = cutoff - chrono::Duration::minutes(2);
+        let parent_header = json!({"type":"session_meta","payload":{"id":"parent","source":"cli"}});
+        let turn = |kind: &str, id: &str, timestamp| json!({
+            "type":"event_msg","timestamp":timestamp,"payload":{"type":kind,"turn_id":id}
+        });
+        let parent = dir.join("parent.jsonl");
+        fs::write(&parent, format!("{parent_header}\n{}\n", turn("task_started", "p", started))).unwrap();
+        fs::File::open(parent).unwrap().set_modified(started.into()).unwrap();
+        let stop = HookState {
+            tool: "codex".into(), session_id: "parent".into(), turn_id: Some("p".into()),
+            active: false, observed_at: cutoff - chrono::Duration::minutes(1),
+        };
+        let rule = FileRule { glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180 };
+        for end in ["task_complete", "turn_aborted"] {
+            let mut worker = fs::File::create(dir.join("worker.jsonl")).unwrap();
+            let child_header = json!({"type":"session_meta","payload":{"id":"worker","forked_from_id":"parent",
+                "source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}});
+            writeln!(worker, "{child_header}\n{parent_header}").unwrap();
+            writeln!(worker, "{}", turn("task_started", "w", started)).unwrap();
+            worker.set_modified(started.into()).unwrap();
+            let mut source = FileSource::new(vec![rule.clone()]);
+            let mut tick = || source.evaluate_with_cutoff(now, std::slice::from_ref(&stop), Some(cutoff));
+            assert!(!tick().working, "a stale worker cannot protect the chat");
+
+            writeln!(worker, "{}", json!({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"poll","output":"progress"}})).unwrap();
+            worker.set_modified(now.into()).unwrap();
+            let report = tick();
+            assert!(report.working, "recent output belongs to the worker's own open turn");
+            assert_eq!(report.agents, [("Codex".into(), 1)]);
+            writeln!(worker, "{}", turn(end, "w", now)).unwrap();
+            worker.set_modified(now.into()).unwrap();
+            assert!(!tick().working, "the worker's own terminal event retires its progress");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_paginated_fork_counts_only_its_own_turns() {
+        use std::fs;
+        use std::io::Write;
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let mut worker = fs::File::create(dir.join("worker.jsonl")).unwrap();
+        let header = json!({"ordinal":0,"type":"session_meta","payload":{"id":"worker","history_mode":"paginated",
+            "subagent_history_start_ordinal":3,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}});
+        let parent = json!({"ordinal":1,"type":"session_meta","payload":{"id":"parent","source":"cli"}});
+        let start = |ordinal, id| json!({"type":"event_msg","ordinal":ordinal,"payload":{"type":"task_started","turn_id":id}});
+        writeln!(worker, "{header}\n{parent}\n{}", start(2, "parent-turn")).unwrap();
+        let rule = FileRule { glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180 };
+        let mut source = FileSource::new(vec![rule]);
+        assert!(!source.evaluate(Utc::now()).working, "copied ancestry is not a live child turn");
+        writeln!(worker, "{}", start(3, "child-turn")).unwrap();
+        assert!(source.evaluate(Utc::now()).working);
         fs::remove_dir_all(root).unwrap();
     }
 

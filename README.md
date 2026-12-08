@@ -20,7 +20,9 @@ This beta hasn’t been notarized by Apple. If macOS says it could not verify Em
 
 Ember detects activity from **Claude Code, OpenAI Codex, Qoder, QwenWork, WorkBuddy CLI**, and the **Antigravity** desktop app, CLI, and IDE. Choose which tools to watch in **Settings → Automatically detected tools**.
 
-By default, Ember watches local session logs. A job can look idle after three minutes without a log update. For Antigravity, Ember also recognizes final replies and cancellations, and keeps the Mac awake if a background command is still running after a reply.
+Ember watches local session logs. In Antigravity, Claude Code, Qoder and WorkBuddy CLI, background commands can keep writing output after the main conversation falls quiet. Ember counts fresh output when it can match the task to the conversation that launched it.
+
+For Codex, Ember follows conversation and worker rollouts. Terminal output held in memory is invisible until Codex writes another event. For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you control can send its own heartbeat with `ember lease`, or you can choose **Stay awake for one hour** in the menu.
 
 ### Connect task events for Codex, Qoder, or Antigravity
 
@@ -30,7 +32,7 @@ For these three tools, Ember can also receive task start and finish events. In S
 - **Qoder** — Restart the IDE to load the changes. In the CLI, run `/hooks` from a trusted working directory to check.
 - **Antigravity** — Open **Customizations → Installed** and check that Ember is enabled.
 
-Choose **Disconnect** to remove the integration. If a tool stops sending events, its last event expires after 15 minutes by default. Ember continues to check session logs.
+Choose **Disconnect** to remove the integration. If a tool stops sending events, its last event expires after 15 minutes by default. Turning off a tool under **Automatically detected tools** disables its built-in log rules and makes Ember ignore its official task events. Custom rules and leases still work. Run `ember doctor` to see whether a configured integration is being ignored.
 
 ## Keep a MacBook running with the lid closed
 
@@ -41,6 +43,8 @@ Right-click the Ember icon, choose **Settings**, enable **Keep running with the 
 - **On battery power**, Ember lets the Mac sleep below the configured charge level (20% by default), including in manual modes. Turn off **Stay awake on battery** to limit protection to times when your Mac is plugged in.
 - **With the lid closed on battery**, Automatic looks for session progress or a renewed keep-awake request within the last five minutes, or activity that meets a configured CPU threshold. Once those signals stop, the grace period is at most one minute. For a long, quiet job, choose **Stay awake for one hour** or **Stay awake continuously**.
 - **When the last job or manual hold ends**, Ember checks that it has released its closed-lid protection. If the MacBook is still on battery with the lid closed and no external display attached, Ember requests sleep. If macOS reports serious thermal pressure while the lid is closed on battery, Ember releases its hold until you open the lid or plug in.
+
+To allow ten minutes between progress signals on closed-lid battery power, run `ember config set --json '{"closed_battery_stall_secs":600}'`. The default is 300 seconds. Setting it to 0 removes this additional cutoff. Individual log freshness limits, hook and lease expiry, and battery and thermal protection still apply.
 
 ## Update or turn off Ember
 

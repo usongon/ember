@@ -222,8 +222,31 @@ fn fresh(state: &HookState, now: DateTime<Utc>, ttl_secs: u32) -> bool {
 }
 
 pub fn read_valid(runtime: &Path, now: DateTime<Utc>, ttl_secs: u32) -> Vec<HookState> {
+    read_records(runtime, now, ttl_secs, &[], |_| None)
+}
+
+/// Only the activity evaluator can determine whether an expired Stop still
+/// guards a task whose output could otherwise renew its old turn.
+pub fn read_for_activity(
+    runtime: &Path,
+    now: DateTime<Utc>,
+    ttl_secs: u32,
+    disabled: &[String],
+    mut pending_background_stop: impl FnMut(&HookState) -> bool,
+) -> Vec<HookState> {
+    read_records(runtime, now, ttl_secs, disabled, |stop| Some(pending_background_stop(stop)))
+}
+
+fn read_records(
+    runtime: &Path,
+    now: DateTime<Utc>,
+    ttl_secs: u32,
+    disabled: &[String],
+    mut retain_stop: impl FnMut(&HookState) -> Option<bool>,
+) -> Vec<HookState> {
     let mut states = Vec::new();
     for tool in TOOLS {
+        if disabled.iter().any(|id| id == tool) { continue; }
         let Ok(dir) = tool_dir(runtime, tool, false) else {
             continue;
         };
@@ -247,7 +270,16 @@ pub fn read_valid(runtime: &Path, now: DateTime<Utc>, ttl_secs: u32) -> Vec<Hook
             }
             if fresh(state, now, ttl_secs) {
                 states.push(record.state);
-            } else if let Ok(_lock) = lock(&dir) {
+                continue;
+            }
+            if matches!(tool, "antigravity" | "qoder") && !state.active && state.observed_at <= now {
+                match retain_stop(state) {
+                    Some(true) => { states.push(record.state); continue; }
+                    None => continue, // Diagnostic reads have no transcript index.
+                    Some(false) => {}
+                }
+            }
+            if let Ok(_lock) = lock(&dir) {
                 // Atomic writers may have refreshed the same path since the scan.
                 if read_state(&path).as_ref() == Some(&record) {
                     let _ = fs::remove_file(&path);
@@ -374,6 +406,58 @@ pub fn run(tool: &str) {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn expired_stop_guards_its_background_turn_across_diagnostic_reads_and_restarts() {
+        use crate::config::FileRule;
+        use crate::evidence::file::FileSource;
+        use serde_json::json;
+
+        let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::minutes(5);
+        let stop = HookState {tool: "antigravity".into(), session_id: "chat".into(),
+            active: false, observed_at: now - chrono::Duration::minutes(17), turn_id: None};
+        apply(&runtime, Event::EndTurn, stop.clone()).unwrap();
+        assert!(read_valid(&runtime, now, 900).is_empty());
+        let path = runtime.join("hooks/antigravity").join(filename("chat"));
+        assert!(path.exists(), "doctor must leave Stop available for the daemon's transcript lookup");
+        let disabled = vec!["antigravity".to_owned()];
+        assert!(read_for_activity(&runtime, now, 900, &disabled, |_| {
+            panic!("disabled presets must not inspect transcripts");
+        }).is_empty());
+        assert!(path.exists(), "the Stop must survive until the preset is re-enabled");
+
+        let brain = runtime.join(".gemini/antigravity/brain");
+        let generated = brain.join("chat/.system_generated");
+        fs::create_dir_all(generated.join("logs")).unwrap();
+        fs::create_dir(generated.join("tasks")).unwrap();
+        let primary = generated.join("logs/transcript.jsonl");
+        let launch = json!({"type":"GENERIC","source":"MODEL","status":"RUNNING",
+            "content":"Tool is running as a background task with task id: chat/task-7"});
+        let prompt = |time| json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","timestamp":time});
+        let write_turn = |at: DateTime<Utc>| {
+            fs::write(&primary, format!("{}\n{launch}\n", prompt(at))).unwrap();
+            File::open(&primary).unwrap().set_modified(at.into()).unwrap();
+        };
+        write_turn(stop.observed_at - chrono::Duration::minutes(1));
+        let output = generated.join("tasks/task-7.log");
+        fs::write(&output, "background output").unwrap();
+        File::open(output).unwrap().set_modified(now.into()).unwrap();
+        let rule = FileRule {glob: brain.join("*/.system_generated/logs/transcript.jsonl").display().to_string(),
+            freshness_window_secs: 180};
+        let daemon_tick = || {
+            let mut source = FileSource::new(vec![rule.clone()]);
+            let events = read_for_activity(&runtime, now, 900, &[], |event| source.pending_background_stop(now, event));
+            source.evaluate_with_cutoff(now, &events, Some(cutoff)).working
+        };
+        assert!(!daemon_tick());
+        assert!(!daemon_tick(), "restarting the daemon must preserve this Stop");
+        write_turn(stop.observed_at + chrono::Duration::minutes(1));
+        assert!(daemon_tick(), "a later native turn can launch work");
+        assert!(!path.exists(), "the old Stop no longer guards this transcript");
+        fs::remove_dir_all(runtime).unwrap();
+    }
 
     #[test]
     fn overlapping_turns_keep_the_newer_start_even_if_the_old_stop_commits_first() {

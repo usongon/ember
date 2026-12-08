@@ -62,15 +62,19 @@ fn parse_action(action: &str) -> Result<Action, String> {
     }
 }
 
-struct Status {
-    found: usize,
+pub struct Status {
+    pub found: usize,
     total: usize,
     path: PathBuf,
 }
 
 impl Status {
-    fn message(&self, tool: &str) -> String {
-        let state = if self.found == self.total {
+    pub fn installed(&self) -> bool {
+        self.found == self.total
+    }
+
+    pub fn message(&self, tool: &str) -> String {
+        let state = if self.installed() {
             "已配置"
         } else if self.found == 0 {
             "未配置"
@@ -103,8 +107,11 @@ fn from_env(tool: &str, action: Action) -> Result<Status, String> {
 }
 
 pub fn installed(tool: &str) -> Result<bool, String> {
-    let status = from_env(tool, Action::Status)?;
-    Ok(status.found == status.total)
+    Ok(status(tool)?.installed())
+}
+
+pub fn status(tool: &str) -> Result<Status, String> {
+    from_env(tool, Action::Status)
 }
 
 pub fn configure(tool: &str, action: &str) -> Result<String, String> {

@@ -348,7 +348,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func save() async {
-        guard let saved, !busy else { return }
+        guard let saved, !busy, !updatingIntegrations else { return }
         busy = true
         defer { busy = false }
         do {
@@ -362,6 +362,7 @@ final class SettingsModel: ObservableObject {
             }.value
             self.saved = updated
             draft = PreferencesDraft(updated)
+            if updated.disabledPresets != saved.disabledPresets { await refreshIntegrations() }
             message = L("Settings saved.")
         } catch { message = error.localizedDescription }
     }
@@ -425,6 +426,8 @@ struct SettingsView: View {
             .buttonStyle(.plain)
             .accessibilityValue(toolsExpanded ? L("Expanded") : L("Collapsed"))
             if toolsExpanded {
+                Text(L("When a tool is off, Ember skips its built-in session log rules and ignores its task events."))
+                    .font(.callout).foregroundStyle(.secondary)
                 LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
                           alignment: .leading, spacing: 10) {
                     ForEach(tools, id: \.0) { id, name in
@@ -482,13 +485,14 @@ struct SettingsView: View {
                 ForEach(["Antigravity", "Codex", "Qoder"], id: \.self) { name in
                     let id = name.lowercased()
                     let state = settings.integrations[id]
-                    let disabled = settings.saved?.disabledPresets.contains(id) == true
+                    let enabled = state?.preset_enabled ?? (settings.saved?.disabledPresets.contains(id) != true)
                     HStack {
                         Text(name)
                         Spacer()
                         if let configured = state?.installed {
-                            if disabled {
-                                Text(L("Auto-detection off")).font(.caption).foregroundStyle(.secondary)
+                            if !enabled {
+                                Text(configured ? L("Connected · events ignored") : L("Auto-detection off"))
+                                    .font(.caption).foregroundStyle(.secondary)
                             } else if configured {
                                 Text(state?.last_event_at == nil ? L("Configured") : L("Event received"))
                                     .font(.caption).foregroundStyle(.secondary)
@@ -496,7 +500,7 @@ struct SettingsView: View {
                             Button(configured ? L("Disconnect") : L("Connect")) {
                                 Task { await settings.changeIntegration(id, remove: configured) }
                             }
-                            .disabled(!configured && (model.service != .current || disabled))
+                            .disabled(!configured && (model.service != .current || !enabled))
                         } else if let error = state?.error {
                             Text(error).font(.caption).foregroundStyle(.secondary)
                         } else {
@@ -533,7 +537,7 @@ struct SettingsView: View {
                 }
                 Spacer()
                 Button(L("Save settings")) { Task { await settings.save() } }
-                    .disabled(!settings.dirty || settings.busy)
+                    .disabled(!settings.dirty || settings.busy || settings.updatingIntegrations)
             }.padding(.horizontal, 20).padding(.vertical, 10)
         }
         .frame(width: 416)

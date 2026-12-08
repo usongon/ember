@@ -14,9 +14,13 @@ use std::time::{Duration, Instant, SystemTime};
 #[derive(Clone)]
 pub(super) struct Rule {
     pub base: PathBuf,
-    pattern: String,
+    pub(super) pattern: String,
     pub window: Duration,
     pub format: Option<Format>,
+    // A task-output match only renews evidence from this primary rule.
+    pub output_for: Option<usize>,
+    pub lookup_sessions: bool,
+    receipts: Option<Arc<super::qoder_receipts::Receipts>>,
 }
 
 struct SubtreeUpdate {
@@ -45,15 +49,49 @@ impl Rule {
             pattern,
             window: Duration::from_secs(rule.freshness_window_secs),
             format,
+            output_for: None,
+            lookup_sessions: false,
+            receipts: None,
         }
     }
 
     pub fn scan(&self) -> FileIndex {
         let mut index = FileIndex::default();
+        if self.lookup_sessions { index.by_session = Some(BTreeMap::new()); }
+        if self.output_for.is_some() {
+            match self.output_directories(&self.base) {
+                Ok(true) => {}
+                result => {
+                    index.complete = result.is_ok();
+                    return index;
+                }
+            }
+        }
         let (files, complete) = self.subtree(&self.base, &self.pattern);
         index.complete = complete;
+        if let Some(receipts) = &self.receipts {
+            index.complete &= receipts.update(&self.base, &self.base, files.iter().map(|(p, m)| (p, m)));
+        }
         index.insert(files);
         index
+    }
+
+    fn output_directories(&self, directory: &Path) -> std::io::Result<bool> {
+        let boundary = if super::transcript::antigravity_brain(&self.base) {
+            self.base.ancestors().nth(2).unwrap_or(&self.base)
+        } else {
+            &self.base
+        };
+        let parents: Vec<_> = directory.ancestors().take_while(|p| p.starts_with(boundary)).collect();
+        for parent in parents.into_iter().rev() {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) if meta.is_dir() && meta.uid() == unsafe { libc::getuid() } => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
     }
 
     fn subtree(&self, dir: &Path, pattern: &str) -> (Vec<(PathBuf, Metadata)>, bool) {
@@ -105,7 +143,14 @@ impl Rule {
         if directory && suffix.is_none() && !self.matches(&path) {
             return None;
         }
-        let (files, complete) = match fs::symlink_metadata(&path) {
+        if self.output_for.is_some() {
+            let directory = path.parent().filter(|p| p.starts_with(&self.base)).unwrap_or(&self.base);
+            match self.output_directories(directory) {
+                Ok(true) => {}
+                result => return Some(SubtreeUpdate { path, files: vec![], complete: result.is_ok() }),
+            }
+        }
+        let (files, mut complete) = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() && self.matches(&path) => (vec![(path.clone(), meta)], true),
             Ok(meta) if meta.is_dir() => suffix
                 .map(|s| self.subtree(&path, s))
@@ -113,6 +158,9 @@ impl Rule {
             Err(e) => (vec![], e.kind() == std::io::ErrorKind::NotFound),
             _ => (vec![], true),
         };
+        if let Some(receipts) = &self.receipts {
+            complete &= receipts.update(&self.base, &path, files.iter().map(|(p, m)| (p, m)));
+        }
         Some(SubtreeUpdate {
             path,
             files,
@@ -126,13 +174,27 @@ pub(super) struct FileIndex {
     pub complete: bool,
     by_path: BTreeMap<PathBuf, Metadata>,
     by_time: BTreeMap<SystemTime, BTreeSet<PathBuf>>,
+    // Qoder hooks identify a session but omit its project. Index the basename
+    // for the configured Qoder primary only, including duplicate identities.
+    by_session: Option<BTreeMap<std::ffi::OsString, BTreeSet<PathBuf>>>,
 }
 
 impl FileIndex {
+    fn qoder_session(path: &Path) -> Option<&std::ffi::OsStr> {
+        let dir = path.parent()?;
+        if dir.file_name().is_some_and(|d| d == "subagents")
+            && path.file_name()?.to_str()?.starts_with("agent-") {
+            dir.parent()?.file_name()
+        } else { path.file_stem() }
+    }
+
     fn insert(&mut self, entries: Vec<(PathBuf, Metadata)>) {
         for (path, meta) in entries {
             if let Ok(time) = meta.modified() {
                 self.by_time.entry(time).or_default().insert(path.clone());
+                if let (Some(sessions), Some(id)) = (&mut self.by_session, Self::qoder_session(&path)) {
+                    sessions.entry(id.to_owned()).or_default().insert(path.clone());
+                }
                 self.by_path.insert(path, meta);
             } else {
                 self.complete = false;
@@ -167,6 +229,12 @@ impl FileIndex {
             return false;
         }
         for path in old {
+            if let (Some(sessions), Some(id)) = (&mut self.by_session, Self::qoder_session(&path))
+                && let Some(paths) = sessions.get_mut(id)
+            {
+                paths.remove(&path);
+                if paths.is_empty() { sessions.remove(id); }
+            }
             let time = self.by_path.remove(&path).unwrap().modified().unwrap();
             let group = self.by_time.get_mut(&time).unwrap();
             group.remove(&path);
@@ -180,6 +248,15 @@ impl FileIndex {
 
     pub fn metadata(&self, path: &Path) -> Option<&Metadata> {
         self.by_path.get(path)
+    }
+
+    pub fn entry(&self, path: &Path) -> Option<(&PathBuf, &Metadata)> {
+        self.by_path.get_key_value(path)
+    }
+
+    pub fn session_files(&self, id: &str) -> impl Iterator<Item = &PathBuf> {
+        self.by_session.as_ref().and_then(|index| index.get(std::ffi::OsStr::new(id)))
+            .into_iter().flatten()
     }
 
     pub fn fresh(
@@ -217,6 +294,7 @@ struct Pending {
     // Directory renames can bring a populated subtree into scope in one event.
     paths: BTreeMap<PathBuf, bool>,
     rescan: bool,
+    receipts_requested: bool,
     busy: bool,
     stop: bool,
     requested_check: u64,
@@ -252,8 +330,22 @@ pub(super) struct History {
 
 impl History {
     pub fn new(rules: Vec<FileRule>, changed: Option<Box<dyn Fn(bool) + Send>>) -> Self {
-        let rules: Vec<_> = rules.iter().map(Rule::new).collect();
-        let index = Arc::new(RwLock::new(vec![]));
+        let mut primary: Vec<_> = rules.iter().map(Rule::new).collect();
+        for (i, config) in rules.iter().enumerate() {
+            // The primary remains authoritative for Stops even when an
+            // optional temp output directory is temporarily unavailable.
+            primary[i].lookup_sessions = config.glob == "~/.qoder/projects/**/*.jsonl";
+            if primary[i].lookup_sessions {
+                primary[i].receipts = Some(Arc::default());
+            }
+            for output in super::background::output_rules(config, &primary[i]) {
+                let mut rule = Rule::new(&output);
+                rule.output_for = Some(i);
+                primary.push(rule);
+            }
+        }
+        let rules = primary;
+        let index = Arc::new(RwLock::new(rules.iter().map(|_| FileIndex::default()).collect()));
         let changes = if let Some(changed) = changed.filter(|_| !rules.is_empty()) {
             let notify = Arc::new(Changes::default());
             notify.pending.lock().unwrap().rescan = true;
@@ -285,6 +377,26 @@ impl History {
 
     pub fn reset_sleep_check(&mut self) {
         self.sleep_check = None;
+    }
+
+    pub fn qoder_owners(&self, rule: &Rule, files: &FileIndex, output: &Path) -> Result<Vec<PathBuf>, ()> {
+        let Some(receipts) = &rule.receipts else { return Ok(Vec::new()) };
+        if receipts.request() {
+            if let Some(changes) = &self.changes {
+                let mut pending = changes.pending.lock().unwrap();
+                pending.receipts_requested = true;
+                changes.wake.notify_one();
+            } else {
+                if !receipts.update(&rule.base, &rule.base, files.by_path.iter()) { return Err(()); }
+            }
+        }
+        Ok(receipts.owners(output))
+    }
+
+    pub fn suspend_qoder_receipts(&self) {
+        for receipts in self.rules.iter().filter_map(|rule| rule.receipts.as_ref()) {
+            receipts.suspend();
+        }
     }
 
     pub fn refresh_for_sleep(&mut self) -> bool {
@@ -320,7 +432,7 @@ impl History {
             return Some(0);
         };
         let p = changes.pending.lock().unwrap();
-        (!p.busy && !p.rescan && p.paths.is_empty()).then_some(p.revision)
+        (!p.busy && !p.rescan && !p.receipts_requested && p.paths.is_empty()).then_some(p.revision)
     }
 }
 
@@ -344,6 +456,9 @@ fn roots(rules: &[Rule]) -> Vec<Option<Root>> {
     rules
         .iter()
         .map(|r| {
+            if r.output_for.is_some() && !r.output_directories(&r.base).unwrap_or(false) {
+                return None;
+            }
             let path = r.base.canonicalize().ok()?;
             let meta = path.metadata().ok()?;
             meta.is_dir().then_some(Root {
@@ -359,6 +474,29 @@ fn roots(rules: &[Rule]) -> Vec<Option<Root>> {
 // agent and replaced/symlinked roots without subscribing to the whole home directory.
 const ROOT_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_SCAN_RETRY: Duration = Duration::from_secs(300);
+
+struct ScanRetry {
+    at: Instant,
+    delay: Duration,
+}
+
+impl ScanRetry {
+    fn new(now: Instant) -> Self { Self { at: now, delay: RETRY_INTERVAL } }
+
+    fn after_scan(&mut self, now: Instant, complete: bool, forced: bool) {
+        if complete || forced { self.delay = RETRY_INTERVAL; }
+        self.at = now + self.delay;
+        if !complete { self.delay = (self.delay * 3).min(MAX_SCAN_RETRY); }
+    }
+
+    fn directory_changed(&mut self, now: Instant) {
+        // Let a repaired directory recover promptly. A busy root cannot postpone
+        // a retry that is already due by sending more events.
+        self.at = self.at.min(now + RETRY_INTERVAL);
+        self.delay = RETRY_INTERVAL;
+    }
+}
 
 fn watch(
     rules: Vec<Rule>,
@@ -368,17 +506,18 @@ fn watch(
 ) {
     let mut watched = vec![];
     let mut probe_at = Instant::now();
-    let mut retry_at = probe_at;
+    let mut stream_retry_at = probe_at;
+    let mut retries: Vec<_> = rules.iter().map(|_| ScanRetry::new(probe_at)).collect();
     let mut checked = 0;
     let mut reported_check = 0;
-    let mut complete = false;
-    let mut notify = false;
+    let mut notify = true; // The first baseline is observable even if a rule is unreadable.
     #[cfg(target_os = "macos")]
     let mut stream = None;
     loop {
         let mut p = changes.pending.lock().unwrap();
         while !p.stop
             && !p.rescan
+            && !p.receipts_requested
             && p.paths.is_empty()
             && p.requested_check == checked
             && Instant::now() < probe_at
@@ -392,10 +531,12 @@ fn watch(
         let check = p.requested_check;
         let flush = check != checked;
         let mut full = std::mem::take(&mut p.rescan);
+        let receipts_requested = std::mem::take(&mut p.receipts_requested);
         let paths = std::mem::take(&mut p.paths);
         p.busy = true;
         drop(p);
 
+        let mut poll = false;
         if Instant::now() >= probe_at || full || flush {
             probe_at = Instant::now() + ROOT_INTERVAL;
             let current = roots(&rules);
@@ -406,14 +547,13 @@ fn watch(
             // FlushSync only covers changes that have reached fseventsd. A
             // rename just before a forced sleep can still be upstream, so take
             // one fresh baseline on this worker before acknowledging the check.
-            full |= flush || (!complete && Instant::now() >= retry_at);
-            if current != watched
-                || (unavailable
-                    && current.iter().any(Option::is_some)
-                    && Instant::now() >= retry_at)
-            {
+            full |= flush;
+            let roots_changed = current != watched;
+            if roots_changed || (unavailable && current.iter().any(Option::is_some) && Instant::now() >= stream_retry_at) {
                 watched = current;
-                full = true;
+                full |= roots_changed;
+                poll = true;
+                stream_retry_at = Instant::now() + RETRY_INTERVAL;
                 #[cfg(target_os = "macos")]
                 {
                     let roots = watched.iter().flatten().map(|r| r.path.as_path()).collect();
@@ -422,40 +562,45 @@ fn watch(
             }
         }
 
-        let mut published = false;
-        if full {
-            // Start the stream first: writes racing the baseline stay in Pending.
-            retry_at = Instant::now() + RETRY_INTERVAL;
-            let fresh: Vec<_> = rules.iter().map(Rule::scan).collect();
-            // Only this worker writes the index. Compare while readers can still evaluate.
-            {
-                let previous = index.read().unwrap();
-                published = fresh.len() != previous.len()
-                    || fresh
-                        .iter()
-                        .zip(previous.iter())
-                        .any(|(a, b)| !a.same_as(b));
+        let mut published = receipts_requested;
+        // Only retry the incomplete rule. Healthy roots still receive events,
+        // or ordinary fallback polls when the OS event stream is unavailable.
+        let scan: Vec<bool> = index.read().unwrap().iter().zip(&retries)
+            .enumerate()
+            .map(|(i, (state, retry))| full || (receipts_requested && rules[i].lookup_sessions)
+                || if state.complete { poll } else { Instant::now() >= retry.at })
+            .collect();
+        let mut replacements = Vec::new();
+        for (i, rule) in rules.iter().enumerate().filter(|(i, _)| scan[*i]) {
+            let fresh = rule.scan();
+            retries[i].after_scan(Instant::now(), fresh.complete, full);
+            if !index.read().unwrap()[i].same_as(&fresh) {
+                replacements.push((i, fresh));
             }
-            if published {
-                let previous = std::mem::replace(&mut *index.write().unwrap(), fresh);
-                drop(previous);
-            }
-        } else if !paths.is_empty() {
+        }
+        if !replacements.is_empty() {
+            let mut state = index.write().unwrap();
+            for (i, fresh) in &mut replacements { std::mem::swap(&mut state[*i], fresh); }
+            published = true;
+        }
+        drop(replacements);
+        if !paths.is_empty() && !full {
             let mut updates = vec![];
             for (path, directory) in paths {
                 for (i, (rule, root)) in rules.iter().zip(&watched).enumerate() {
-                    if let Some(rel) = root.as_ref().and_then(|r| path.strip_prefix(&r.path).ok())
+                    if !scan[i] && let Some(rel) = root.as_ref().and_then(|r| path.strip_prefix(&r.path).ok())
                         && let Some(update) = rule.changed(rel, directory)
                     {
-                        updates.push((i, update));
+                        updates.push((i, directory, update));
                     }
                 }
             }
             let mut state = index.write().unwrap();
-            for (i, update) in updates {
+            for (i, directory, update) in updates {
                 published |= state[i].replace(&update.path, update.files);
                 published |= state[i].complete && !update.complete;
                 state[i].complete &= update.complete;
+                if directory && !state[i].complete { retries[i].directory_changed(Instant::now()); }
             }
         }
         if flush {
@@ -465,14 +610,14 @@ fn watch(
             }
             checked = check;
         }
-        complete = index.read().unwrap().iter().all(|i| i.complete);
+        let complete = index.read().unwrap().iter().all(|i| i.complete);
         let mut p = changes.pending.lock().unwrap();
         if published {
             p.revision = p.revision.wrapping_add(1);
         }
         p.busy = false;
         notify |= published;
-        if !p.rescan && p.paths.is_empty() && !p.stop {
+        if !p.rescan && !p.receipts_requested && p.paths.is_empty() && !p.stop {
             let check_finished = reported_check != checked;
             if check_finished {
                 p.check_result = Some((checked, complete));
@@ -497,6 +642,27 @@ mod tests {
     use crate::evidence::file::FileSource;
     use chrono::Utc;
     use std::thread;
+
+    #[test]
+    fn failed_scans_back_off_and_recover_after_a_change_or_sleep_barrier() {
+        let mut now = Instant::now();
+        let mut retry = ScanRetry::new(now);
+        for seconds in [5, 15, 45, 135, 300, 300] {
+            retry.after_scan(now, false, false);
+            assert_eq!(retry.at - now, Duration::from_secs(seconds));
+            now = retry.at;
+        }
+        retry.after_scan(now, false, false);
+        retry.directory_changed(now);
+        assert_eq!(retry.at - now, RETRY_INTERVAL);
+        retry.directory_changed(now + RETRY_INTERVAL);
+        assert_eq!(retry.at - now, RETRY_INTERVAL);
+        retry.after_scan(now, false, true);
+        assert_eq!(retry.at - now, RETRY_INTERVAL);
+        retry.after_scan(now, true, false);
+        retry.after_scan(now, false, false);
+        assert_eq!(retry.at - now, RETRY_INTERVAL);
+    }
 
     fn until(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(12);

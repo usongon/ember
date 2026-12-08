@@ -159,6 +159,7 @@ struct IntegrationStatus: Decodable {
     let installed: Bool?
     let error: String?
     let last_event_at: String?
+    let preset_enabled: Bool?
 }
 
 enum EmberCLI {

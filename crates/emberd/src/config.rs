@@ -19,6 +19,7 @@ fn d_max() -> u32 { 86400 }
 fn d_true() -> bool { true }
 fn d_fresh() -> u64 { 120 }
 fn d_preset_fresh() -> u64 { 180 }
+fn d_closed_battery_stall() -> u32 { 300 }
 fn d_notify() -> bool { true }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -50,6 +51,8 @@ pub struct FileRule {
 pub struct Config {
     #[serde(default = "d_tick")] pub tick_secs: u64,
     #[serde(default = "d_grace")] pub grace_secs: u64,
+    /// Additional progress window on closed battery. Zero leaves source-specific expiry in effect.
+    #[serde(default = "d_closed_battery_stall")] pub closed_battery_stall_secs: u32,
     #[serde(default = "d_threshold")] pub battery_threshold: u8,
     #[serde(default = "d_hyst")] pub battery_hysteresis: u8,
     #[serde(default = "d_true")] pub keep_awake_on_battery: bool,
@@ -70,6 +73,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             tick_secs: d_tick(), grace_secs: d_grace(), battery_threshold: d_threshold(),
+            closed_battery_stall_secs: d_closed_battery_stall(),
             battery_hysteresis: d_hyst(), process_rules: vec![], file_rules: vec![],
             keep_awake_on_battery: true, keep_awake_with_lid_closed: true,
             lease_default_ttl_secs: d_ttl(), lease_max_lifetime_secs: d_max(),

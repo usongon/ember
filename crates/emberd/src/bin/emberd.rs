@@ -4,7 +4,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use ember_proto::*;
 use emberd::config::{self, Config};
 use emberd::engine::{self, Inputs, Memory, Params};
-use emberd::evidence::{file::FileSource, lease::LeaseSource, process::ProcessSource};
+use emberd::evidence::{SourceReport, file::FileSource, lease::LeaseSource, process::ProcessSource};
 use emberd::ipc::{self, EngineMsg};
 use emberd::power::{battery, helper_link, idle::IdleAssertion, native};
 use emberd::snapshot;
@@ -16,18 +16,26 @@ use std::time::{Duration, Instant};
 
 struct Sources {
     process: ProcessSource,
+    process_report: Option<SourceReport>,
     files: FileSource,
     leases: LeaseSource,
 }
 
 impl Sources {
-    fn evaluate(&mut self, cfg: &Config, runtime: &Path, now: DateTime<Utc>, closed_battery: bool) -> Vec<emberd::evidence::SourceReport> {
-        let mut events = emberd::hooks::read_valid(runtime, now, cfg.lease_default_ttl_secs);
-        events.retain(|e| !cfg.disabled_presets.contains(&e.tool));
-        let cutoff = closed_battery.then(|| now - chrono::Duration::minutes(5));
-        vec![self.process.evaluate_rules(closed_battery), self.files.evaluate_with_cutoff(now, &events, cutoff),
+    fn evaluate(&mut self, cfg: &Config, runtime: &Path, now: DateTime<Utc>, closed_battery: bool, refresh_process: bool) -> Vec<SourceReport> {
+        let events = emberd::hooks::read_for_activity(runtime, now, cfg.lease_default_ttl_secs, &cfg.disabled_presets,
+            |stop| self.files.pending_background_stop(now, stop));
+        let cutoff = closed_battery_cutoff(cfg, now, closed_battery);
+        if refresh_process { self.process_report = None; }
+        let process = self.process_report.get_or_insert_with(|| self.process.evaluate_rules(closed_battery));
+        vec![process.clone(), self.files.evaluate_with_cutoff(now, &events, cutoff),
              self.leases.evaluate_with_cutoff(now, cutoff)]
     }
+}
+
+fn closed_battery_cutoff(cfg: &Config, now: DateTime<Utc>, closed_battery: bool) -> Option<DateTime<Utc>> {
+    (closed_battery && cfg.closed_battery_stall_secs > 0)
+        .then(|| now - chrono::Duration::seconds(i64::from(cfg.closed_battery_stall_secs)))
 }
 
 fn build_sources(cfg: &Config, leases_dir: &Path, changed: Arc<dyn Fn(bool) + Send + Sync>) -> Sources {
@@ -36,6 +44,7 @@ fn build_sources(cfg: &Config, leases_dir: &Path, changed: Arc<dyn Fn(bool) + Se
     file_rules.extend(cfg.file_rules.clone());
     Sources {
         process: ProcessSource::new(cfg.process_rules.clone()),
+        process_report: None,
         files: FileSource::watching_with_callback(file_rules, move |checked| changed(checked)),
         leases: LeaseSource::new(leases_dir.to_path_buf()),
     }
@@ -96,6 +105,20 @@ fn can_release_without_activity(manual: ManualMode, blocked: Option<BlockedReaso
 
 fn automatic_sleep_allowed(blocked: Option<BlockedReason>, working: bool) -> bool {
     blocked.is_none() && !working
+}
+
+fn sleep_reason(blocked: Option<BlockedReason>, manual: ManualMode, previous_manual: ManualMode,
+               cutoff_excluded: bool, explicit_end: bool) -> &'static str {
+    match (blocked, manual) {
+        (Some(BlockedReason::Thermal), _) => "thermal",
+        (Some(BlockedReason::LowBattery), _) => "low_battery",
+        (Some(BlockedReason::BatteryPolicy), _) => "battery_policy",
+        (_, ManualMode::Off) => "manual_off",
+        _ if previous_manual == ManualMode::On => "manual_hold_ended",
+        _ if explicit_end => "task_ended",
+        _ if cutoff_excluded => "closed_battery_cutoff",
+        _ => "no_recent_activity",
+    }
 }
 
 /// The release ACK is asynchronous. Drain queued control events before acting on it.
@@ -209,6 +232,9 @@ fn main() {
     let mut manual = ManualControl { mode: ManualMode::Auto, until: None };
     let mut assertion = IdleAssertion::default();
     let mut lid_sleep = LidSleep::Idle;
+    // The release ACK and the final sleep check can arrive several evaluations later.
+    let mut release_reason = "no_recent_activity";
+    let mut cutoff_during_grace = false;
     let mut helper = helper_link::HelperLink::default();
     let mut current_snap = idle_snapshot();
     let mut last_snap_json = String::new();
@@ -234,6 +260,7 @@ fn main() {
         }
         let mut request = None;
         let mut kick = false;
+        let mut file_event = false;
         let mut released = false;
         let mut power_changed = false;
         let mut queue_empty = false;
@@ -243,7 +270,7 @@ fn main() {
             Ok(EngineMsg::FilesChecked) => barrier_wake = true,
             Ok(EngineMsg::FilesChanged) => {
                 files_queued.store(false, Ordering::Release);
-                kick = true;
+                file_event = true;
             }
             Ok(EngineMsg::Request { req, reply }) => {
                 manual.set(&req, Utc::now());
@@ -267,7 +294,7 @@ fn main() {
 
         let now = Instant::now();
         let utc = Utc::now();
-        if power_changed || kick || matches!(&request, Some((Request::On | Request::OnForHour | Request::Off | Request::Auto, _))) {
+        if power_changed || file_event || kick || matches!(&request, Some((Request::On | Request::OnForHour | Request::Off | Request::Auto, _))) {
             sources.files.reset_sleep_check();
             lid_sleep.recheck_now(now);
         }
@@ -289,7 +316,7 @@ fn main() {
         kick |= released || final_check || (sample_battery && inputs.on_closed_battery())
             || inputs.on_closed_battery() != previous_closed
             || inputs.manual != previous_manual;
-        if tick_due || sample_battery || kick {
+        if tick_due || sample_battery || kick || file_event {
             let mut warnings = vec![];
             let changed = config::reload_if_changed(&cfg_path, &mut cfg, &mut cfg_mtime, &mut warnings);
             if changed == Some(true) {
@@ -300,14 +327,19 @@ fn main() {
                 config_warning = Some(warning);
             }
         }
-        if tick_due || kick {
+        if tick_due || kick || file_event {
             let new_sig = rules_sig(&cfg);
             if new_sig != sig {
                 sources = build_sources(&cfg, &leases_dir, files_changed.clone());
                 sig = new_sig;
             }
-            inputs.evidence = sources.evaluate(&cfg, &dir, utc, inputs.on_closed_battery());
-            next_tick = Instant::now().checked_add(Duration::from_secs(cfg.tick_secs.max(1)));
+            // A chatty command can publish several output updates per second.
+            // Keep its file evidence current without spawning ps on every write.
+            let refresh_process = tick_due || kick;
+            inputs.evidence = sources.evaluate(&cfg, &dir, utc, inputs.on_closed_battery(), refresh_process);
+            if refresh_process {
+                next_tick = Instant::now().checked_add(Duration::from_secs(cfg.tick_secs.max(1)));
+            }
         }
         let params = Params {
             grace: Duration::from_secs(cfg.grace_secs),
@@ -341,6 +373,12 @@ fn main() {
         }
         let desired = decision.desired_disablesleep;
         let ending = current_snap.desired_disablesleep && !desired;
+        let cutoff_excluded = sources.files.cutoff_excluded_active() || sources.leases.cutoff_excluded_active();
+        if ending || (lid_sleep != LidSleep::Idle && can_release_without_activity(inputs.manual, decision.blocked_reason)) {
+            release_reason = sleep_reason(decision.blocked_reason, inputs.manual, current_snap.manual,
+                cutoff_during_grace || cutoff_excluded, decision.tasks_ended);
+        }
+        cutoff_during_grace = decision.status == Status::Grace && (cutoff_during_grace || cutoff_excluded);
         if ending || lid_sleep != LidSleep::Idle {
             // The lid or power source may have changed since the last periodic sample.
             let working = inputs.evidence.iter().any(|source| source.working);
@@ -367,13 +405,15 @@ fn main() {
                 // A completed check cannot be reused after deferring this release attempt.
                 let incomplete = !policy_release && sources.files.sleep_check_failed();
                 if lid_sleep.finish_check(current) {
+                    let at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
                     match native::request_sleep() {
-                        Ok(()) => eprintln!("[power] 合盖保护已释放，已请求系统休眠"),
-                        Err(e) => eprintln!("[power] 系统休眠请求失败：{e}"),
+                        Ok(()) => eprintln!("[{at}] [power] reason={release_reason} 合盖保护已释放，已请求系统休眠"),
+                        Err(e) => eprintln!("[{at}] [power] reason={release_reason} 系统休眠请求失败：{e}"),
                     }
                 } else if incomplete {
                     lid_sleep = LidSleep::Idle;
-                    eprintln!("[power] 会话目录读取不完整，已释放保护并交由 macOS 休眠");
+                    eprintln!("[{}] [power] reason={release_reason} 会话目录读取不完整，已释放保护并交由 macOS 休眠",
+                        chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
                 } else if files_checked || buffered.is_some() {
                     sources.files.reset_sleep_check();
                     lid_sleep.recheck_now(Instant::now());
@@ -448,6 +488,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_writes_reuse_the_process_sample_until_a_full_evaluation() {
+        let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut sources = Sources {
+            files: FileSource::new(vec![]), leases: LeaseSource::new(runtime.join("leases")),
+            process: ProcessSource::new(vec![]),
+            process_report: Some(SourceReport { source_id: "process".into(), working: true,
+                explicit_end: false, reasons: vec![], warnings: vec![], agents: vec![] }),
+        };
+        let cfg = Config::default();
+        let now = Utc::now();
+        let working = |sources: &mut Sources, refresh| sources.evaluate(&cfg, &runtime, now, true, refresh)
+            .into_iter().any(|report| report.source_id == "process" && report.working);
+        assert!(working(&mut sources, false));
+        assert!(working(&mut sources, false));
+        assert!(!working(&mut sources, true));
+    }
+    #[test]
+    fn release_diagnostics_identify_the_deciding_policy_or_evidence() {
+        use ManualMode::{Auto, Off, On};
+        assert_eq!(sleep_reason(Some(BlockedReason::LowBattery), Auto, Auto, true, true), "low_battery");
+        assert_eq!(sleep_reason(Some(BlockedReason::Thermal), On, On, false, false), "thermal");
+        assert_eq!(sleep_reason(Some(BlockedReason::BatteryPolicy), Auto, Auto, false, false), "battery_policy");
+        assert_eq!(sleep_reason(None, Off, On, false, false), "manual_off");
+        assert_eq!(sleep_reason(None, Auto, On, false, false), "manual_hold_ended");
+        assert_eq!(sleep_reason(None, Auto, Auto, true, false), "closed_battery_cutoff");
+        assert_eq!(sleep_reason(None, Auto, Auto, false, true), "task_ended");
+        assert_eq!(sleep_reason(None, Auto, Auto, true, true), "task_ended");
+        assert_eq!(sleep_reason(None, Auto, Auto, false, false), "no_recent_activity");
+    }
+    #[test]
+    fn stall_window_only_adds_a_cutoff_on_closed_battery() {
+        let now = Utc::now();
+        let mut cfg = Config::default();
+        assert_eq!(closed_battery_cutoff(&cfg, now, true), Some(now - chrono::Duration::minutes(5)));
+        cfg.closed_battery_stall_secs = 720;
+        assert_eq!(closed_battery_cutoff(&cfg, now, true), Some(now - chrono::Duration::minutes(12)));
+        assert_eq!(closed_battery_cutoff(&cfg, now, false), None);
+        cfg.closed_battery_stall_secs = 0;
+        assert_eq!(closed_battery_cutoff(&cfg, now, true), None);
+    }
     #[test]
     fn low_battery_notification_uses_the_configured_threshold_in_both_languages() {
         assert_eq!(low_battery_message(18, false), "Battery below 18%. Ember will let your Mac sleep.");

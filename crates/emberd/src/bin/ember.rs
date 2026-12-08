@@ -151,6 +151,7 @@ fn cmd_lease(args: &[String]) {
 }
 
 fn cmd_doctor() {
+    let mut warnings = vec![];
     match rpc(&Request::Doctor) {
         Some(Response::Doctor(d)) => {
             println!("helper: connected={} actual={:?} err={:?}", d.helper.connected, d.helper.actual, d.helper.last_error);
@@ -161,23 +162,24 @@ fn cmd_doctor() {
             for r in &d.file_rules {
                 println!("  [{}{}] {}", if r.base_exists { "在" } else { "缺" }, if r.fresh { "/活" } else { "" }, r.glob);
             }
-            println!("warnings:"); for w in &d.warnings { println!("  {w}"); }
+            warnings = d.warnings;
         }
         _ => println!("daemon 未运行，无法 doctor"),
     }
     println!("官方任务事件接入：");
-    integration_status(false);
+    warnings.extend(integration_status(false));
+    print_warnings(&warnings);
 }
 
 fn cmd_presets() {
     let cfg = emberd::config::load(&paths::config_path()).unwrap_or_else(|e| fail(e));
-    println!("内置 agent 预设（默认启用，transcript 新鲜度检测）：");
+    println!("内置 agent 预设（默认启用，检测会话日志及已接入的官方任务事件）：");
     for p in emberd::presets::PRESETS {
         let off = cfg.disabled_presets.iter().any(|d| d == p.id);
         println!("  [{}] {} ({})", if off { "关" } else { "开" }, p.label, p.id);
         for g in p.globs { println!("        {g}"); }
     }
-    println!("关闭个别：config.toml 加 disabled_presets = [\"id\"]；自定义 agent：加 [[file_rules]]/[[process_rules]]。");
+    println!("在 config.toml 中用 disabled_presets = [\"id\"] 关闭工具预设。关闭后会停用该工具的内置日志规则，并忽略其官方任务事件（Hook）。自定义 [[file_rules]]、[[process_rules]] 和租约仍然生效。");
 }
 
 fn cmd_config(args: &[String]) {
@@ -218,31 +220,48 @@ fn cmd_mode(args: &[String]) {
     }
 }
 
-fn integration_status(json: bool) {
+fn print_warnings(warnings: &[String]) {
+    println!("warnings:");
+    for warning in warnings { println!("  {warning}"); }
+}
+
+fn integration_status(json: bool) -> Vec<String> {
     use emberd::integrations;
-    let cfg = emberd::config::load(&paths::config_path()).unwrap_or_default();
-    let events = emberd::hooks::read_valid(&paths::runtime_dir(), Utc::now(), cfg.lease_default_ttl_secs);
+    let cfg = emberd::config::load(&paths::config_path());
+    let ttl = cfg.as_ref().map(|cfg| cfg.lease_default_ttl_secs).unwrap_or_default();
+    let events = emberd::hooks::read_valid(&paths::runtime_dir(), Utc::now(), ttl);
     let mut all = serde_json::Map::new();
+    let mut warnings = vec![];
+    if let Err(error) = &cfg { warnings.push(error.to_string()); }
     for tool in ["antigravity", "codex", "qoder"] {
         let last = events.iter().filter(|e| e.tool == tool).map(|e| e.observed_at).max();
+        let enabled = cfg.as_ref().ok().map(|cfg| !cfg.disabled_presets.iter().any(|id| id == tool));
+        let registration = integrations::status(tool);
+        if enabled == Some(false) && (registration.as_ref().is_ok_and(|r| r.found > 0) || last.is_some()) {
+            warnings.push(format!("{tool} 已被 disabled_presets 禁用。Ember 会忽略该工具的官方任务事件（Hook）。"));
+        }
         if json {
-            let status = match integrations::installed(tool) {
-                Ok(installed) => serde_json::json!({"installed": installed, "last_event_at": last}),
+            let mut status = match registration {
+                Ok(registration) => serde_json::json!({"installed": registration.installed(), "last_event_at": last}),
                 Err(error) => serde_json::json!({"error": error}),
             };
+            status["preset_enabled"] = serde_json::json!(enabled);
             all.insert(tool.into(), status);
         } else {
-            println!("{}", integrations::configure(tool, "status").unwrap_or_else(|e| e));
+            println!("{}", registration.map(|r| r.message(tool)).unwrap_or_else(|e| e));
             if let Some(at) = last { println!("  最近一次收到事件：{at}"); }
         }
     }
     if json { println!("{}", serde_json::Value::Object(all)); }
+    warnings
 }
 
 fn cmd_integrate(args: &[String]) {
     use emberd::integrations;
     if matches!(args, [s] if s == "status") || matches!(args, [s, j] if s == "status" && j == "--json") {
-        integration_status(args.len() == 2);
+        let json = args.len() == 2;
+        let warnings = integration_status(json);
+        if !json && !warnings.is_empty() { print_warnings(&warnings); }
         return;
     }
     let (tool, action) = match args {

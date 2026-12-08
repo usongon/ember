@@ -4,6 +4,7 @@
 use crate::evidence::{EvidenceSource, SourceReport};
 use chrono::{DateTime, Duration, Utc};
 use ember_proto::{LeaseRecord, LeaseState, LeaseVerdict, Reason};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub struct ReconcileOutput {
@@ -45,6 +46,8 @@ pub fn reconcile(records: &[LeaseRecord], now: DateTime<Utc>) -> ReconcileOutput
 
 pub struct LeaseSource {
     dir: PathBuf,
+    previous_active: HashSet<String>,
+    cutoff_excluded_active: bool,
 }
 
 /// id 不得含路径分隔符/穿越（daemon 侧守卫，与 CLI 一致）。
@@ -53,7 +56,8 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl LeaseSource {
-    pub fn new(dir: PathBuf) -> Self { LeaseSource { dir } }
+    pub fn new(dir: PathBuf) -> Self { LeaseSource { dir, previous_active: HashSet::new(), cutoff_excluded_active: false } }
+    pub fn cutoff_excluded_active(&self) -> bool { self.cutoff_excluded_active }
     fn path(&self, id: &str) -> PathBuf { self.dir.join(format!("{id}.json")) }
 }
 
@@ -67,11 +71,18 @@ impl LeaseSource {
     pub fn evaluate_with_cutoff(&mut self, now: DateTime<Utc>, progress_since: Option<DateTime<Utc>>) -> SourceReport {
         let records = ember_proto::lease_io::read_all(&self.dir);
         let out = reconcile(&records, now);
+        self.cutoff_excluded_active = false;
         // 先从 verdicts 构建报告（顺序硬保证），再应用文件动作。
         let active: Vec<_> = records.iter().zip(&out.verdicts)
-            .filter(|(r, (_, verdict))| *verdict == LeaseVerdict::Working
-                && progress_since.is_none_or(|since| r.updated_at >= since))
+            .filter(|(r, (_, verdict))| {
+                if *verdict != LeaseVerdict::Working { return false; }
+                let recent = progress_since.is_none_or(|since| r.updated_at >= since);
+                self.cutoff_excluded_active |= !recent && self.previous_active.contains(&r.id);
+                recent
+            })
             .map(|(record, _)| record).collect();
+        self.previous_active.clear();
+        self.previous_active.extend(active.iter().map(|record| record.id.clone()));
         let working = !active.is_empty();
         // explicit_end 仅在「有 Released 且无 Expired 混入」时成立：
         // Expired 是沉默/崩溃（非显式结束），混入时必须走 grace（spec skip-grace「全部显式结束」）。
@@ -172,11 +183,17 @@ mod tests {
         let mut r = rec(LeaseState::Active, 1000, 1000, 3600, 86400);
         ember_proto::lease_io::write_atomic(&path, &r).unwrap();
         let mut source = LeaseSource::new(dir.clone());
+        assert!(source.evaluate(now(1200)).working);
         assert!(!source.evaluate_with_cutoff(now(1400), Some(now(1100))).working);
+        assert!(source.cutoff_excluded_active());
+        assert!(!source.evaluate_with_cutoff(now(1400), Some(now(1100))).working);
+        assert!(!source.cutoff_excluded_active(), "an already quiet lease cannot explain a later release");
         assert!(source.evaluate(now(1400)).working);
+        assert!(!source.cutoff_excluded_active());
         r.updated_at = now(1390);
         ember_proto::lease_io::write_atomic(&path, &r).unwrap();
         assert!(source.evaluate_with_cutoff(now(1400), Some(now(1100))).working);
+        assert!(!source.cutoff_excluded_active());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

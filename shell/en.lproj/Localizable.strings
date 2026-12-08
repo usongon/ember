@@ -11,6 +11,7 @@
 "Automatic resumes at %@" = "Automatic resumes at %@";
 "Automatic" = "Automatic";
 "Automatically detected tools" = "Automatically detected tools";
+"When a tool is off, Ember skips its built-in session log rules and ignores its task events." = "When a tool is off, Ember skips its built-in session log rules and ignores its task events.";
 "Background service disconnected" = "Background service disconnected";
 "Background service is off" = "Background service is off";
 "Background service needs an update" = "Background service needs an update";
@@ -30,6 +31,7 @@
 "Configured" = "Configured";
 "Connect" = "Connect";
 "Connected tools report task activity directly to Ember. Choose Connect to update a tool’s user configuration." = "Connected tools report task activity directly to Ember. Choose Connect to update a tool’s user configuration.";
+"Connected · events ignored" = "Connected · events ignored";
 "Connecting to background service" = "Connecting to background service";
 "Copy" = "Copy";
 "Couldn’t load settings. %@" = "Couldn’t load settings. %@";

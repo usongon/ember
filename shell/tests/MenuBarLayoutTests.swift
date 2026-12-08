@@ -146,6 +146,15 @@ private final class ClickProbe: NSView {
         require(persisted.map(PreferencesDraft.init) == original, "integration actions saved in-progress preferences")
         await settings.save()
         require(!settings.dirty && settings.saved.map(PreferencesDraft.init) == unsaved, "draft could not be saved afterwards")
+        await settings.changeIntegration("codex", remove: false)
+        settings.draft.disabled.insert("codex")
+        await settings.save()
+        let disabled = settings.integrations["codex"]
+        require(disabled?.installed == true && disabled?.preset_enabled == false, "saved preset should suppress the connected Codex integration")
+        settings.draft.disabled.remove("codex")
+        await settings.save()
+        require(settings.integrations["codex"]?.preset_enabled == true, "saved preset should re-enable Codex events")
+        await settings.changeIntegration("codex", remove: true)
         print("Settings model integration checks passed")
     }
 
