@@ -19,16 +19,20 @@ impl Home {
     }
 
     fn cli(&self, args: &[&str]) -> String {
-        let output = Command::new(env!("CARGO_BIN_EXE_ember"))
-            .env("HOME", &self.0)
-            .env_remove("CODEX_HOME")
-            .env_remove("QODER_CONFIG_DIR")
-            .env_remove("EMBER_UI_LANGUAGE")
-            .args(args)
-            .output()
-            .unwrap();
+        let output = self.command()
+            .env("EMBER_UI_LANGUAGE", "zh-Hans")
+            .args(args).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn command(&self) -> Command {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_ember"));
+        cli.env("HOME", &self.0)
+            .env_remove("CODEX_HOME")
+            .env_remove("QODER_CONFIG_DIR")
+            .env_remove("EMBER_UI_LANGUAGE");
+        cli
     }
 
     fn hook(&self, tool: &str, bytes: &[u8]) -> Vec<u8> {
@@ -71,6 +75,88 @@ impl Drop for Home {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn codex_diagnostics_follow_current_hook_positions_and_preserve_user_approvals() {
+    let f = Home::new();
+    let codex = f.0.join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let hooks = codex.join("hooks.json");
+    let config = codex.join("config.toml");
+    let unrelated = r#"{"hooks":[{"type":"command","command":"true"}]}"#;
+    fs::write(&hooks, format!(r#"{{"hooks":{{"Stop":[{unrelated}]}}}}"#)).unwrap();
+    let approval = format!("[hooks.state.\"{}:stop:0:0\"]\ntrusted_hash = \"sha256:unrelated\"\n", hooks.display());
+    fs::write(&config, &approval).unwrap();
+    assert!(f.cli(&["integrate", "codex"]).contains("/hooks"));
+    let status = || serde_json::from_str::<Value>(&f.cli(&["integrate", "status", "--json"])).unwrap()["codex"].clone();
+    let missing = status();
+    assert_eq!(missing["installed"], true);
+    assert!(missing["warning"].as_str().is_some_and(|w| w.contains("Stop") && w.contains("/hooks")), "{missing}");
+    assert!(f.cli(&["doctor"]).split_once("warnings:").unwrap().1.contains("/hooks"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), approval);
+
+    // These values were reported by the native Codex hooks/list for these exact handlers.
+    let mut reviewed = approval;
+    for (event, index, hash) in [
+        ("stop", 1, "aa6e0aabe4e3f83a9c86bc57539dafc5f2d4b435e1dba4c1229866c569291d3b"),
+        ("post_tool_use", 0, "5ffb1640dacf8a644f907913d0024aec4b5a3f174b0daba97bf8ec1758ce4026"),
+        ("user_prompt_submit", 0, "effc4e4c16d1b7b9b71d44fc69281fd81d4d71ab3e44fadf222de81fd4b84366"),
+        ("session_end", 0, "a1d8897b3a6eaf14a345f47702085501a3a7c2d7dd39cf2530561237c4a035db"),
+        ("interrupt", 0, "377288423dc8d9bfcd676a098d1bf84959d7ce77fdb3be9765ff84e9e9626f4a"),
+    ] {
+        reviewed.push_str(&format!("[hooks.state.\"{}:{event}:{index}:0\"]\ntrusted_hash = \"sha256:{hash}\"\n", hooks.display()));
+    }
+    fs::write(&config, &reviewed).unwrap();
+    assert!(status()["warning"].is_null());
+    let disabled = format!("{reviewed}enabled = false\n");
+    fs::write(&config, &disabled).unwrap();
+    let warning = status()["warning"].as_str().unwrap().to_owned();
+    assert!(warning.contains("Interrupt") && warning.contains("停用"), "{warning}");
+    let changed = reviewed.replace("377288423dc8d9bf", "0000000000000000");
+    fs::write(&config, &changed).unwrap();
+    assert!(status()["warning"].as_str().unwrap().contains("Interrupt"));
+    fs::write(&config, &reviewed).unwrap();
+    let mut contents = serde_json::from_slice::<Value>(&fs::read(&hooks).unwrap()).unwrap();
+    contents["hooks"]["Stop"].as_array_mut().unwrap().insert(0, serde_json::from_str(unrelated).unwrap());
+    fs::write(&hooks, contents.to_string()).unwrap();
+    assert!(status()["warning"].as_str().unwrap().contains("Stop"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), reviewed);
+    fs::write(&config, "private_token = 'confidential'\n[invalid").unwrap();
+    let malformed = status();
+    assert_eq!(malformed["installed"], true);
+    assert!(malformed["warning"].as_str().unwrap().contains("config.toml"));
+    assert!(!malformed.to_string().contains("confidential"));
+}
+
+#[test]
+fn codex_install_and_doctor_use_the_terminal_or_app_language() {
+    let f = Home::new();
+    for args in [&["integrate", "codex"][..], &["doctor"]] {
+        let mut cli = f.command();
+        cli.args(args).env("LC_ALL", "en_US.UTF-8");
+        let result = cli.output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout).unwrap().contains("No saved Codex hook approvals"));
+        let result = cli.env("EMBER_UI_LANGUAGE", "zh-Hans").output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout).unwrap().contains("未找到 Codex 的 Hook 授信记录"));
+    }
+}
+
+#[test]
+fn diagnostic_reads_leave_expired_hook_records_for_the_daemon() {
+    let f = Home::new();
+    f.event("codex", json!({"hook_event_name":"Stop", "session_id":"expired"}));
+    let dir = f.runtime().join("hooks/codex");
+    let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["observed_at"] = json!(Utc::now() - Duration::days(3));
+    let contents = record.to_string();
+    fs::write(&path, &contents).unwrap();
+    f.cli(&["integrate", "status", "--json"]);
+    f.cli(&["doctor"]);
+    assert_eq!(fs::read_to_string(path).unwrap(), contents);
 }
 
 #[test]

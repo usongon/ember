@@ -11,6 +11,13 @@ struct PresentationTests {
         precondition(L("%@ · %lld sessions", "Codex", 2) == (chinese ? "Codex · 2 个会话" : "Codex · 2 sessions"))
         precondition(LiveStatus.Agent(name: "transcript", sessions: 1).displayName == (chinese ? "会话日志" : "Session log"))
         precondition(LiveStatus.Agent(name: "custom-agent", sessions: 2).displayName == "custom-agent")
+        let hookStatus = #"{"installed":true,"warning":"Check /hooks"}"#
+        let awaitingReview = try JSONDecoder().decode(IntegrationStatus.self, from: Data(hookStatus.utf8))
+        precondition(awaitingReview.label(enabled: true) == L("Review hooks"))
+        let withEvent = hookStatus.replacingOccurrences(of: "{", with: #"{"last_event_at":"2026-12-09T08:00:00Z","#)
+        let received = try JSONDecoder().decode(IntegrationStatus.self, from: Data(withEvent.utf8))
+        precondition(received.label(enabled: true) == L("Event received") && received.warning != nil)
+        precondition(received.label(enabled: false) == L("Connected · events ignored"))
         let json = """
         {"grace_secs":900,"battery_threshold":80,"notify":true,"disabled_presets":[],
          "keep_awake_on_battery":true,"keep_awake_with_lid_closed":true}

@@ -31,8 +31,28 @@ impl Inputs {
 pub struct Memory {
     pub grace_until: Option<Instant>,
     pub guard_latched: bool,
+    /// First and last consecutive negative-current reads on AC.
+    ac_discharge: Option<(Instant, Instant)>,
     thermal_latched: bool,
     pub prev_working: Vec<String>,
+}
+
+const CONFIRM_AC_DISCHARGE: Duration = Duration::from_secs(30);
+// The daemon samples power at least every ten seconds while running.
+const MAX_SAMPLE_GAP: Duration = Duration::from_secs(20);
+
+impl Memory {
+    /// Call only after a hardware read, including failed reads marked stale.
+    pub fn observe_battery(&mut self, battery: &BatteryStatus, now: Instant) {
+        if battery.stale || battery.present != Some(true) || battery.charging != Some(true)
+            || battery.discharging != Some(true) {
+            self.ac_discharge = None;
+            return;
+        }
+        let start = self.ac_discharge.filter(|(_, last)| now.duration_since(*last) <= MAX_SAMPLE_GAP)
+            .map_or(now, |(start, _)| start);
+        self.ac_discharge = Some((start, now));
+    }
 }
 
 pub struct Decision {
@@ -58,12 +78,15 @@ pub fn evaluate(inputs: &Inputs, mem: &mut Memory, now: Instant, p: &Params) -> 
     // 1 电池 veto（回差 latch）
     let was_latched = mem.guard_latched;
     let battery = inputs.battery;
-    if !battery.stale {
-        match (battery.charging, battery.percent) {
-            (Some(true), _) => mem.guard_latched = false,
-            (Some(false), Some(level)) if level < p.battery_threshold => mem.guard_latched = true,
-            (Some(false), Some(level)) if level >= p.battery_threshold.saturating_add(p.battery_hysteresis).min(100) => mem.guard_latched = false,
-            _ => {}
+    if !battery.stale && let Some(ac) = battery.charging {
+        let release_at = p.battery_threshold.saturating_add(p.battery_hysteresis).min(100);
+        let healthy_ac = ac && (battery.present == Some(false) || battery.discharging == Some(false));
+        let draining_ac = ac && battery.discharging == Some(true)
+            && mem.ac_discharge.is_some_and(|(start, last)| last.duration_since(start) >= CONFIRM_AC_DISCHARGE);
+        if healthy_ac || battery.percent.is_some_and(|level| level >= release_at) {
+            mem.guard_latched = false;
+        } else if (!ac || draining_ac) && battery.percent.is_some_and(|level| level < p.battery_threshold) {
+            mem.guard_latched = true;
         }
     }
     if inputs.lid_closed == Some(false) || (!battery.stale && battery.charging == Some(true)) {
@@ -154,7 +177,7 @@ mod tests {
     use super::*;
 
     fn params() -> Params { Params { grace: Duration::from_secs(60), battery_threshold: 20, battery_hysteresis: 5, keep_awake_on_battery: true, keep_awake_with_lid_closed: true, config_usable: true } }
-    fn bat(percent: u8, charging: bool) -> BatteryStatus { BatteryStatus { percent: Some(percent), charging: Some(charging), present: Some(true), stale: false, veto: false } }
+    fn bat(percent: u8, charging: bool) -> BatteryStatus { BatteryStatus { percent: Some(percent), charging: Some(charging), discharging: Some(!charging), present: Some(true), stale: false, veto: false } }
     fn report(id: &str, working: bool, explicit_end: bool) -> SourceReport {
         SourceReport { source_id: id.into(), working, explicit_end, reasons: if working { vec![Reason { source: id.into(), tool: "t".into(), task: "k".into(), detail: String::new() }] } else { vec![] }, warnings: vec![], agents: vec![] }
     }
@@ -249,7 +272,7 @@ mod tests {
         assert!(!d2.warnings.iter().any(|w| w.contains("battery")));
     }
     #[test]
-    fn hysteresis_release_and_ac_never_veto() {
+    fn hysteresis_release_and_healthy_ac_never_veto() {
         let mut m = Memory::default();
         let t = Instant::now();
         evaluate(&inputs(vec![], ManualMode::Auto, bat(10, false)), &mut m, t, &params());
@@ -265,6 +288,86 @@ mod tests {
         let d2 = evaluate(&inputs(vec![], ManualMode::Auto, bat(5, true)), &mut m2, t, &params());
         assert_eq!(d2.status, Status::Idle); assert!(!m2.guard_latched);
     }
+    #[test]
+    fn low_discharging_dock_releases_manual_hold_without_enabling_closed_battery_sleep() {
+        let t = Instant::now();
+        let mut m = Memory::default();
+        let mut input = inputs(vec![], ManualMode::On, BatteryStatus { discharging: Some(true), ..bat(19, true) });
+        input.lid_closed = Some(true);
+        for seconds in [0, 10, 20] {
+            let now = t + Duration::from_secs(seconds);
+            m.observe_battery(&input.battery, now);
+            let d = evaluate(&input, &mut m, now, &params());
+            assert!(d.hold);
+        }
+        let now = t + Duration::from_secs(30);
+        assert!(evaluate(&input, &mut m, now, &params()).hold);
+        m.observe_battery(&input.battery, now);
+        let d = evaluate(&input, &mut m, now, &params());
+        assert_eq!(d.blocked_reason, Some(BlockedReason::LowBattery));
+        assert!(!d.hold && !d.desired_disablesleep);
+        assert!(!input.on_closed_battery());
+    }
+
+    #[test]
+    fn dock_guard_obeys_threshold_and_hysteresis_and_recovers_on_ac() {
+        let t = Instant::now();
+        let mut m = Memory::default();
+        let mut run = |seconds, level, current, stale| {
+            let sample = BatteryStatus { discharging: current, stale, ..bat(level, true) };
+            let now = t + Duration::from_secs(seconds);
+            m.observe_battery(&sample, now);
+            let input = inputs(vec![report("file", true, false)], ManualMode::Auto, sample);
+            evaluate(&input, &mut m, now, &params())
+        };
+        for (seconds, level) in [(0, 76), (10, 68), (20, 58), (30, 49), (40, 20)] {
+            assert!(run(seconds, level, Some(true), false).hold);
+        }
+        assert_eq!(run(50, 19, Some(true), false).blocked_reason, Some(BlockedReason::LowBattery));
+        assert_eq!(run(60, 22, None, false).blocked_reason, Some(BlockedReason::LowBattery));
+        assert_eq!(run(70, 25, Some(false), true).blocked_reason, Some(BlockedReason::LowBattery));
+        assert_eq!(run(80, 24, Some(true), false).blocked_reason, Some(BlockedReason::LowBattery));
+        assert!(run(90, 25, Some(true), false).hold);
+        assert!(run(100, 19, Some(true), false).hold);
+        assert_eq!(run(110, 19, Some(true), false).blocked_reason, Some(BlockedReason::LowBattery));
+        assert!(run(120, 19, Some(false), false).hold);
+    }
+
+    #[test]
+    fn transient_interrupted_and_unknown_dock_samples_do_not_confirm_discharge() {
+        let t = Instant::now();
+        for interruption in [bat(19, true), BatteryStatus { discharging: None, ..bat(19, true) },
+            BatteryStatus { stale: true, discharging: Some(true), ..bat(19, true) }] {
+            let mut m = Memory::default();
+            let drain = BatteryStatus { discharging: Some(true), ..bat(19, true) };
+            for (seconds, sample) in [(0, drain), (10, drain), (20, interruption), (30, drain),
+                (100, drain), (110, drain), (120, drain), (130, drain)] {
+                let now = t + Duration::from_secs(seconds);
+                m.observe_battery(&sample, now);
+                let input = inputs(vec![], ManualMode::On, sample);
+                let blocked = evaluate(&input, &mut m, now, &params()).blocked_reason;
+                assert_eq!(blocked, if sample.stale { Some(BlockedReason::BatteryUnknown) }
+                    else if seconds == 130 { Some(BlockedReason::LowBattery) } else { None });
+            }
+        }
+    }
+
+    #[test]
+    fn full_and_optimized_charging_pauses_do_not_block_on_ac() {
+        let mut p = params();
+        p.battery_threshold = 90;
+        let t = Instant::now();
+        for level in [100, 80] {
+            let mut m = Memory::default();
+            let input = inputs(vec![], ManualMode::On, bat(level, true));
+            for seconds in [0, 10, 20, 30, 40] {
+                let now = t + Duration::from_secs(seconds);
+                m.observe_battery(&input.battery, now);
+                assert!(evaluate(&input, &mut m, now, &p).hold);
+            }
+        }
+    }
+
     #[test]
     fn unknown_data_cannot_release_low_battery_latch() {
         let t = Instant::now();
@@ -299,7 +402,7 @@ mod tests {
     }
     #[test]
     fn desktop_hold_never_disables_system_sleep() {
-        let desktop = BatteryStatus { percent: None, charging: Some(true), present: Some(false), stale: false, veto: false };
+        let desktop = BatteryStatus { percent: None, charging: Some(true), discharging: None, present: Some(false), stale: false, veto: false };
         let active = inputs(vec![report("lease", true, false)], ManualMode::Auto, desktop);
         let d = evaluate(&active, &mut Memory::default(), Instant::now(), &params());
         assert!(d.hold && !d.desired_disablesleep);

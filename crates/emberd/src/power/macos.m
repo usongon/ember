@@ -68,11 +68,27 @@ struct BatteryReading {
     int present;
     int capacity;
     int maximum;
+    int64_t current_ma;
 };
+
+static int64_t batteryCurrent(CFTypeRef value) {
+    int64_t ma;
+    if (value && CFGetTypeID(value) == CFNumberGetTypeID() && !CFNumberIsFloatType(value) &&
+        CFNumberGetValue(value, kCFNumberSInt64Type, &ma)) return ma;
+    return INT64_MIN;
+}
+
+int64_t ember_instant_battery_current(void) {
+    io_service_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    CFTypeRef value = copyProperty(battery, CFSTR("InstantAmperage"));
+    int64_t current = batteryCurrent(value);
+    if (value) CFRelease(value);
+    return current;
+}
 
 struct BatteryReading ember_battery(void) {
     @autoreleasepool {
-        struct BatteryReading reading = {-1, -1, -1, -1};
+        struct BatteryReading reading = {-1, -1, -1, -1, INT64_MIN};
         CFTypeRef snapshot = IOPSCopyPowerSourcesInfo();
         if (!snapshot) return reading;
         CFStringRef source = IOPSGetProvidingPowerSourceType(snapshot);
@@ -92,6 +108,8 @@ struct BatteryReading ember_battery(void) {
                 reading.present = 1;
                 reading.capacity = numberValue(CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentCapacityKey)));
                 reading.maximum = numberValue(CFDictionaryGetValue(desc, CFSTR(kIOPSMaxCapacityKey)));
+                // powerd publishes signed average battery mA in this description.
+                reading.current_ma = batteryCurrent(CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentKey)));
                 break;
             }
             CFRelease(sources);

@@ -2,7 +2,7 @@
 use crate::config::FileRule;
 use crate::evidence::{EvidenceSource, SourceReport};
 use crate::hooks::HookState;
-use super::history::{History, Rule};
+use super::history::{History, Rule, WorkingFiles};
 use super::transcript::{Format, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
@@ -13,6 +13,13 @@ use std::time::SystemTime;
 /// 最小 glob 匹配：`*` 匹配非分隔符任意串，`**` 匹配含分隔符任意串。
 // shortcut: 手写 glob 避免 regex/glob 依赖, 复杂 pattern（? []）不支持, 需要时加 glob crate
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    // The stock recursive rules scan long rollout names. A literal suffix
+    // matches at any depth without trying each possible split of the path.
+    if let Some(suffix) = pattern.strip_prefix("**/*")
+        && !suffix.contains(['/', '*'])
+    {
+        return text.ends_with(suffix);
+    }
     fn m(p: &[u8], t: &[u8]) -> bool {
         if p.is_empty() { return t.is_empty(); }
         if p.starts_with(b"**") {
@@ -25,8 +32,8 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
         }
         if p[0] == b'*' {
             let rest = &p[1..];
-            for i in 0..=t.len() {
-                if t[..i].contains(&b'/') { break; }
+            let end = t.iter().position(|ch| *ch == b'/').unwrap_or(t.len());
+            for i in 0..=end {
                 if m(rest, &t[i..]) { return true; }
             }
             return false;
@@ -108,6 +115,8 @@ pub struct FileSource {
     transcripts: Transcripts,
     cached_agents: Vec<(String, usize)>,
     previous_sessions: BTreeSet<(String, String)>,
+    working_files: WorkingFiles,
+    unpublished_files: BTreeSet<(usize, PathBuf)>,
     // Keep a superseded observation retired even after its transcript ages out.
     superseded: BTreeMap<(String, String), DateTime<Utc>>,
     cutoff_excluded: bool,
@@ -130,7 +139,7 @@ impl FileSource {
     }
 
     fn with_history(history: History) -> Self {
-        Self { history, evaluated_revision: None, unreadable_revision: None, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), superseded: BTreeMap::new(), cutoff_excluded: false, had_events: false, last_count_at: None }
+        Self { history, evaluated_revision: None, unreadable_revision: None, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), working_files: WorkingFiles::new(), unpublished_files: BTreeSet::new(), superseded: BTreeMap::new(), cutoff_excluded: false, had_events: false, last_count_at: None }
     }
 
     pub fn cutoff_excluded_active(&self) -> bool { self.cutoff_excluded }
@@ -242,6 +251,17 @@ impl FileSource {
     }
 
     pub fn evaluate_with_cutoff(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>) -> SourceReport {
+        self.evaluate_sample(now, events, progress_since, || now)
+    }
+
+    /// Preserve the tick's TTL/cutoff while admitting real writes that arrived
+    /// during the daemon's power, process and file metadata reads.
+    pub fn evaluate_live_with_cutoff(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>) -> SourceReport {
+        self.evaluate_sample(now, events, progress_since, Utc::now)
+    }
+
+    fn evaluate_sample(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>,
+                       sample_end: impl FnOnce() -> DateTime<Utc>) -> SourceReport {
         // Resolve evidence per conversation before counting chats or deciding to release sleep.
         let mut event_by_session = BTreeMap::new();
         for event in events {
@@ -269,13 +289,18 @@ impl FileSource {
         let mut renewed_hooks = BTreeSet::new();
         let mut reasons = vec![];
         let mut working = false;
-        let index = self.history.read();
+        let cached = self.history.read();
+        let index = self.history.for_evaluation(&cached, &self.working_files, &mut self.unpublished_files,
+            now_sys, progress_since.map(Into::into));
+        let observed_at = sample_end();
+        let mut working_files = WorkingFiles::new();
         let revision = self.history.revision();
-        self.evaluated_revision = revision.filter(|_| index.iter().all(|i| i.complete));
-        self.unreadable_revision = None;
+        let complete = index.iter().all(|i| i.complete());
+        self.evaluated_revision = revision.filter(|_| complete);
+        self.unreadable_revision = revision.filter(|_| !complete);
         self.cutoff_excluded = false;
         let mut fresh_qoder_output = false;
-        for (indexed_rule, files) in self.history.rules.iter().zip(index.iter()) {
+        for (rule_index, (indexed_rule, files)) in self.history.rules.iter().zip(index.iter()).enumerate() {
             let rule = indexed_rule.output_for.map_or(indexed_rule, |i| &self.history.rules[i]);
             // A current hook owns its own lifetime. Its background heartbeat
             // uses the stall window; standalone file evidence uses the rule's TTL.
@@ -283,7 +308,7 @@ impl FileSource {
                 && stale_hook_labels.contains(agent_label(&rule.base.to_string_lossy())))
                 .and_then(|since| (now - since).to_std().ok());
             let window = hook_window.map_or(rule.window, |w| w.max(rule.window));
-            for (evidence, evidence_meta, mtime) in files.fresh(now_sys, window) {
+            for (evidence, evidence_meta, mtime) in files.fresh(now_sys.checked_sub(window), observed_at.into()) {
                 let (f, meta, output_task) = if let Some(i) = indexed_rule.output_for {
                     if evidence_meta.len() == 0 { continue; }
                     let direct = super::background::primary_for(rule, evidence);
@@ -293,10 +318,10 @@ impl FileSource {
                         fresh_qoder_output = true;
                         let mut candidates = self.transcripts.known_qoder_owners(evidence);
                         candidates.extend(direct.map(|(p, _)| p));
-                        let mut resolve = |paths| self.transcripts.qoder_owner(paths, &rule.base, &index[i], evidence, task, now, &mut recent);
+                        let mut resolve = |paths| self.transcripts.qoder_owner(paths, &rule.base, &index[i], evidence, task, observed_at, &mut recent);
                         let owner = resolve(candidates).and_then(|owner| match owner {
                             Some(path) => Ok(Some(path)),
-                            None => resolve(self.history.qoder_owners(rule, &index[i], evidence)?),
+                            None => resolve(self.history.qoder_owners(rule, index[i].cached, evidence)?),
                         });
                         match owner {
                             Ok(Some(path)) => (path, task),
@@ -328,7 +353,7 @@ impl FileSource {
                 let mut parsed = None;
                 if let Some(format) = rule.format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
                     if need_count { recent.insert(f.clone()); }
-                    let Some(log) = self.transcripts.inspect(format, f, meta, now) else {
+                    let Some(log) = self.transcripts.inspect(format, f, meta, observed_at) else {
                         self.evaluated_revision = None;
                         self.unreadable_revision = revision;
                         continue;
@@ -342,11 +367,17 @@ impl FileSource {
                 if output_task.is_some() && !output_progress { continue; }
                 let session = parsed.and_then(|log| log.id()).map(str::to_owned).unwrap_or_else(|| f.to_string_lossy().into_owned());
                 let key = (name, session);
+                let mut remember_file = || {
+                    working_files.insert((rule_index, evidence.clone()), output_task.map(|_| f.clone()));
+                };
                 if let Some(event) = event_by_session.get(&(key.0.as_str(), key.1.as_str())) {
                     if let Some(log) = parsed {
                         if parent_restart || log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
                         if !self.superseded.contains_key(&key) {
-                            if event.active && (output_progress || log.active()) && has_progress { renewed_hooks.insert(key); }
+                            if event.active && (output_progress || log.active()) && has_progress {
+                                remember_file();
+                                renewed_hooks.insert(key);
+                            }
                             continue;
                         }
                         if !output_progress && log.finished(event) { ended.insert(key); continue; }
@@ -361,6 +392,7 @@ impl FileSource {
                     continue;
                 }
                 working = true;
+                remember_file();
                 if reasons.is_empty() {
                     reasons.push(Reason { source: "file".into(), tool: key.0.clone(), task: f.strip_prefix(&rule.base).unwrap_or(f).display().to_string(), detail: evidence.display().to_string() });
                 }
@@ -428,6 +460,12 @@ impl FileSource {
         } else if !working {
             self.cached_agents.clear();
             self.previous_sessions.clear();
+        }
+        if need_count || !working {
+            self.working_files = working_files;
+        } else {
+            // Short-circuit evaluations only visited some of the active files.
+            self.working_files.extend(working_files);
         }
         SourceReport { source_id: "activity".into(), working, explicit_end, reasons, warnings: vec![], agents: self.cached_agents.clone() }
     }
@@ -811,6 +849,8 @@ mod tests {
         assert!(glob_match("**/*.jsonl", "a/b/c.jsonl"));
         assert!(glob_match("**/*.jsonl", "c.jsonl"));
         assert!(!glob_match("**/*.jsonl", "a/b/c.txt"));
+        assert!(!glob_match("**/*.jsonl", "old.jsonl/会话.txt"));
+        assert!(glob_match("**/task-*.log", "项目/jobs/task-1.log"));
     }
     #[test]
     fn glob_single_star_no_separator() {

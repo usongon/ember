@@ -222,7 +222,7 @@ fn fresh(state: &HookState, now: DateTime<Utc>, ttl_secs: u32) -> bool {
 }
 
 pub fn read_valid(runtime: &Path, now: DateTime<Utc>, ttl_secs: u32) -> Vec<HookState> {
-    read_records(runtime, now, ttl_secs, &[], |_| None)
+    read_records(runtime, now, ttl_secs, &[], None::<fn(&HookState) -> bool>)
 }
 
 /// Only the activity evaluator can determine whether an expired Stop still
@@ -232,9 +232,9 @@ pub fn read_for_activity(
     now: DateTime<Utc>,
     ttl_secs: u32,
     disabled: &[String],
-    mut pending_background_stop: impl FnMut(&HookState) -> bool,
+    pending_background_stop: impl FnMut(&HookState) -> bool,
 ) -> Vec<HookState> {
-    read_records(runtime, now, ttl_secs, disabled, |stop| Some(pending_background_stop(stop)))
+    read_records(runtime, now, ttl_secs, disabled, Some(pending_background_stop))
 }
 
 fn read_records(
@@ -242,7 +242,7 @@ fn read_records(
     now: DateTime<Utc>,
     ttl_secs: u32,
     disabled: &[String],
-    mut retain_stop: impl FnMut(&HookState) -> Option<bool>,
+    mut retain_stop: Option<impl FnMut(&HookState) -> bool>,
 ) -> Vec<HookState> {
     let mut states = Vec::new();
     for tool in TOOLS {
@@ -272,12 +272,11 @@ fn read_records(
                 states.push(record.state);
                 continue;
             }
-            if matches!(tool, "antigravity" | "qoder") && !state.active && state.observed_at <= now {
-                match retain_stop(state) {
-                    Some(true) => { states.push(record.state); continue; }
-                    None => continue, // Diagnostic reads have no transcript index.
-                    Some(false) => {}
-                }
+            // Only the activity evaluator prunes expired records. Status and doctor are read-only.
+            let Some(retain_stop) = retain_stop.as_mut() else { continue };
+            if matches!(tool, "antigravity" | "qoder") && !state.active && state.observed_at <= now && retain_stop(state) {
+                states.push(record.state);
+                continue;
             }
             if let Ok(_lock) = lock(&dir) {
                 // Atomic writers may have refreshed the same path since the scan.

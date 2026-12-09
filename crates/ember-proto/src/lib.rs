@@ -51,6 +51,9 @@ pub struct BatteryStatus {
     pub percent: Option<u8>,
     /// Whether the power source is AC (including a full battery).
     pub charging: Option<bool>,
+    /// Direction of measured internal battery current, independent of AC attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discharging: Option<bool>,
     pub present: Option<bool>,
     #[serde(default)] pub stale: bool,
     pub veto: bool,
@@ -58,7 +61,7 @@ pub struct BatteryStatus {
 
 impl BatteryStatus {
     pub fn unknown() -> Self {
-        Self { percent: None, charging: None, present: None, stale: true, veto: false }
+        Self { percent: None, charging: None, discharging: None, present: None, stale: true, veto: false }
     }
 }
 

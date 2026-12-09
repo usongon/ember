@@ -22,13 +22,13 @@ Ember detects activity from **Claude Code, OpenAI Codex, Qoder, QwenWork, WorkBu
 
 Ember watches local session logs. In Antigravity, Claude Code, Qoder and WorkBuddy CLI, background commands can keep writing output after the main conversation falls quiet. Ember counts fresh output when it can match the task to the conversation that launched it.
 
-For Codex, Ember follows conversation and worker rollouts. Terminal output held in memory is invisible until Codex writes another event. For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you control can send its own heartbeat with `ember lease`, or you can choose **Stay awake for one hour** in the menu.
+For Codex, Ember follows conversation and worker rollouts, including older conversations resumed in the desktop app. It checks for writes while the log file is still open. Terminal output held in memory is invisible until Codex writes another event. For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you control can send its own heartbeat with `ember lease`, or you can choose **Stay awake for one hour** in the menu.
 
 ### Connect task events for Codex, Qoder, or Antigravity
 
 For these three tools, Ember can also receive task start and finish events. In Settings, expand **Notify Ember when tasks start and finish** and click **Connect** beside the tool. This adds Ember’s command to the tool’s user configuration. A session reported by both a hook and a log counts once.
 
-- **Codex** — Review and trust Ember’s command in the CLI’s `/hooks` menu or the desktop app’s Hooks settings.
+- **Codex** — Review Ember’s five lifecycle hooks in the CLI’s `/hooks` menu or the desktop app’s Hooks settings and trust the ones you want to run. If events still do not arrive, run `ember doctor` to check their saved approvals. Changes to the hook list can require a new review in Codex.
 - **Qoder** — Restart the IDE to load the changes. In the CLI, run `/hooks` from a trusted working directory to check.
 - **Antigravity** — Open **Customizations → Installed** and check that Ember is enabled.
 
@@ -40,7 +40,7 @@ Right-click the Ember icon, choose **Settings**, enable **Keep running with the 
 
 ![MacBook settings for closed-lid use, battery power, and the low-battery cutoff](assets/screenshots/settings-en.png)
 
-- **On battery power**, Ember lets the Mac sleep below the configured charge level (20% by default), including in manual modes. Turn off **Stay awake on battery** to limit protection to times when your Mac is plugged in.
+- **On battery power**, Ember lets the Mac sleep below the configured charge level (20% by default), including in manual modes. Low-battery protection also applies when a dock is connected but the battery continues to discharge. Turn off **Stay awake on battery** to limit protection to times when your Mac is plugged in.
 - **With the lid closed on battery**, Automatic looks for session progress or a renewed keep-awake request within the last five minutes, or activity that meets a configured CPU threshold. Once those signals stop, the grace period is at most one minute. For a long, quiet job, choose **Stay awake for one hour** or **Stay awake continuously**.
 - **When the last job or manual hold ends**, Ember checks that it has released its closed-lid protection. If the MacBook is still on battery with the lid closed and no external display attached, Ember requests sleep. If macOS reports serious thermal pressure while the lid is closed on battery, Ember releases its hold until you open the lid or plug in.
 

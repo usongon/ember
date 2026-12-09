@@ -4,7 +4,11 @@ pub fn text<'a>(english: &'a str, chinese: &'a str) -> &'a str {
 }
 
 pub fn english_ui() -> bool {
-    std::env::var_os("EMBER_UI_LANGUAGE").as_deref() == Some(std::ffi::OsStr::new("en"))
+    // The app supplies its selected language. Direct CLI calls use the terminal's
+    // message locale, and keep the historical Chinese default for an unspecified locale.
+    let language = ["EMBER_UI_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"].into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|s| !s.is_empty()));
+    language.is_some_and(|s| s.split(['_', '-', '.']).next() == Some("en"))
 }
 
 macro_rules! message {

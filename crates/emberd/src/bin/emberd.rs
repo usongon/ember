@@ -28,7 +28,7 @@ impl Sources {
         let cutoff = closed_battery_cutoff(cfg, now, closed_battery);
         if refresh_process { self.process_report = None; }
         let process = self.process_report.get_or_insert_with(|| self.process.evaluate_rules(closed_battery));
-        vec![process.clone(), self.files.evaluate_with_cutoff(now, &events, cutoff),
+        vec![process.clone(), self.files.evaluate_live_with_cutoff(now, &events, cutoff),
              self.leases.evaluate_with_cutoff(now, cutoff)]
     }
 }
@@ -242,6 +242,7 @@ fn main() {
     let mut inputs = Inputs { evidence: vec![], manual: manual.mode, battery: BatteryStatus::unknown(), lid_closed: None, hot: false };
     let mut bat_warning = None;
     let mut assertion_error = None;
+    let mut codex_warning = emberd::integrations::CodexWarning::default();
     let mut next_assertion_attempt = Instant::now();
     let mut next_tick = Some(Instant::now());
     let mut next_battery = Instant::now();
@@ -309,6 +310,7 @@ fn main() {
         if sample_battery {
             bat_warning = battery::update(&mut inputs.battery, battery::read()).err()
                 .map(|e| format!("[power] 电源信息读取失败：{e}"));
+            mem.observe_battery(&inputs.battery, now);
             inputs.lid_closed = if inputs.battery.present == Some(true) { native::lid_closed() } else { None };
             inputs.hot = inputs.on_closed_battery() && native::thermal_state().is_hot();
             next_battery = now + Duration::from_secs(10);
@@ -429,6 +431,9 @@ fn main() {
         });
         let mut warnings = decision.warnings;
         warnings.extend([config_warning.clone(), bat_warning.clone(), assertion_error.clone()].into_iter().flatten());
+        if !cfg.disabled_presets.iter().any(|id| id == "codex") {
+            warnings.extend(codex_warning.refresh());
+        }
         if let Some(err) = &helper.status.last_error {
             warnings.push(format!("[helper] {err}"));
         } else if desired && !helper.status.connected {

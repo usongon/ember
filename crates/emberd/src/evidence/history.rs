@@ -5,7 +5,8 @@ use super::transcript::Format;
 use crate::config::FileRule;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata};
-use std::ops::Bound::{Included, Unbounded};
+use std::io;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
@@ -59,7 +60,7 @@ impl Rule {
         let mut index = FileIndex::default();
         if self.lookup_sessions { index.by_session = Some(BTreeMap::new()); }
         if self.output_for.is_some() {
-            match self.output_directories(&self.base) {
+            match self.allowed_directory(&self.base) {
                 Ok(true) => {}
                 result => {
                     index.complete = result.is_ok();
@@ -76,16 +77,21 @@ impl Rule {
         index
     }
 
-    fn output_directories(&self, directory: &Path) -> std::io::Result<bool> {
-        let boundary = if super::transcript::antigravity_brain(&self.base) {
+    // A primary's explicitly configured root may be a symlink. Below it,
+    // direct path probes must observe the same no-symlink boundary as a walk.
+    // Temporary output additionally requires our uid from its trusted boundary.
+    fn allowed_directory(&self, directory: &Path) -> io::Result<bool> {
+        let output = self.output_for.is_some();
+        let boundary = if output && super::transcript::antigravity_brain(&self.base) {
             self.base.ancestors().nth(2).unwrap_or(&self.base)
         } else {
             &self.base
         };
-        let parents: Vec<_> = directory.ancestors().take_while(|p| p.starts_with(boundary)).collect();
+        let parents: Vec<_> = directory.ancestors()
+            .take_while(|p| p.starts_with(boundary) && (output || *p != boundary)).collect();
         for parent in parents.into_iter().rev() {
             match fs::symlink_metadata(parent) {
-                Ok(meta) if meta.is_dir() && meta.uid() == unsafe { libc::getuid() } => {}
+                Ok(meta) if meta.is_dir() && self.allowed_owner(&meta) => {}
                 Ok(_) => return Ok(false),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(e) => return Err(e),
@@ -94,18 +100,38 @@ impl Rule {
         Ok(true)
     }
 
+    fn allowed_owner(&self, meta: &Metadata) -> bool {
+        self.output_for.is_none() || meta.uid() == unsafe { libc::getuid() }
+    }
+
+    fn file_metadata(&self, path: &Path) -> io::Result<Option<Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok((meta.is_file() && self.allowed_owner(&meta)).then_some(meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn subtree(&self, dir: &Path, pattern: &str) -> (Vec<(PathBuf, Metadata)>, bool) {
         let mut files = vec![];
         let mut complete = walk_files(dir, pattern, &mut files);
         let entries = files
             .into_iter()
             .filter(|p| self.matches(p))
-            .filter_map(|p| match fs::symlink_metadata(&p) {
-                Ok(meta) if meta.is_file() => Some((p, meta)),
-                Ok(_) => None,
-                Err(e) => {
-                    complete &= e.kind() == std::io::ErrorKind::NotFound;
-                    None
+            .filter_map(|p| {
+                if self.output_for.is_some() {
+                    match self.allowed_directory(p.parent()?) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(_) => { complete = false; return None; }
+                    }
+                }
+                match self.file_metadata(&p) {
+                    Ok(meta) => meta.map(|m| (p, m)),
+                    Err(_) => {
+                        complete = false;
+                        None
+                    }
                 }
             })
             .collect();
@@ -143,29 +169,27 @@ impl Rule {
         if directory && suffix.is_none() && !self.matches(&path) {
             return None;
         }
-        if self.output_for.is_some() {
-            let directory = path.parent().filter(|p| p.starts_with(&self.base)).unwrap_or(&self.base);
-            match self.output_directories(directory) {
-                Ok(true) => {}
-                result => return Some(SubtreeUpdate { path, files: vec![], complete: result.is_ok() }),
-            }
+        let parent = path.parent().filter(|p| p.starts_with(&self.base)).unwrap_or(&self.base);
+        match self.allowed_directory(parent) {
+            Ok(true) => {}
+            result => return Some(self.update(path, vec![], result.is_ok())),
         }
-        let (files, mut complete) = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && self.matches(&path) => (vec![(path.clone(), meta)], true),
-            Ok(meta) if meta.is_dir() => suffix
+        let (files, complete) = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && self.allowed_owner(&meta) && self.matches(&path) => (vec![(path.clone(), meta)], true),
+            Ok(meta) if meta.is_dir() && self.allowed_owner(&meta) => suffix
                 .map(|s| self.subtree(&path, s))
                 .unwrap_or((vec![], true)),
             Err(e) => (vec![], e.kind() == std::io::ErrorKind::NotFound),
             _ => (vec![], true),
         };
+        Some(self.update(path, files, complete))
+    }
+
+    fn update(&self, path: PathBuf, files: Vec<(PathBuf, Metadata)>, mut complete: bool) -> SubtreeUpdate {
         if let Some(receipts) = &self.receipts {
             complete &= receipts.update(&self.base, &path, files.iter().map(|(p, m)| (p, m)));
         }
-        Some(SubtreeUpdate {
-            path,
-            files,
-            complete,
-        })
+        SubtreeUpdate { path, files, complete }
     }
 }
 
@@ -203,13 +227,7 @@ impl FileIndex {
     }
 
     fn has_version(&self, path: &Path, meta: &Metadata) -> bool {
-        self.by_path.get(path).is_some_and(|old| {
-            old.ino() == meta.ino()
-                && old.dev() == meta.dev()
-                && old.len() == meta.len()
-                && old.mode() == meta.mode()
-                && old.modified().ok() == meta.modified().ok()
-        })
+        self.by_path.get(path).is_some_and(|old| same_version(old, meta))
     }
 
     fn same_as(&self, other: &Self) -> bool {
@@ -246,6 +264,12 @@ impl FileIndex {
         true
     }
 
+    fn apply(&mut self, update: SubtreeUpdate) -> bool {
+        let changed = self.replace(&update.path, update.files) || (self.complete && !update.complete);
+        self.complete &= update.complete;
+        changed
+    }
+
     pub fn metadata(&self, path: &Path) -> Option<&Metadata> {
         self.by_path.get(path)
     }
@@ -264,10 +288,19 @@ impl FileIndex {
         now: SystemTime,
         window: Duration,
     ) -> impl Iterator<Item = (&PathBuf, &Metadata, SystemTime)> {
-        let from = now.checked_sub(window).map(Included).unwrap_or(Unbounded);
+        self.fresh_between(now.checked_sub(window), now)
+    }
+
+    fn fresh_between(&self, from: Option<SystemTime>, through: SystemTime)
+        -> impl Iterator<Item = (&PathBuf, &Metadata, SystemTime)> {
         // An APFS write can be a fraction of a microsecond ahead of the
         // wall-clock sample taken immediately after it.
-        let through = now.checked_add(Duration::from_micros(1)).unwrap_or(now);
+        let through = through.checked_add(Duration::from_micros(1)).unwrap_or(through);
+        let from = match from {
+            Some(t) if t > through => Excluded(through), // Wall clock stepped backwards.
+            Some(t) => Included(t),
+            None => Unbounded,
+        };
         self.by_time
             .range((from, Included(through)))
             .flat_map(move |(time, paths)| {
@@ -288,6 +321,58 @@ impl FileIndex {
             .flat_map(|(_, paths)| paths)
     }
 }
+
+// Point-in-time overrides for evidence about to expire. Keep them local to
+// the evaluation so a concurrent worker publication cannot be overwritten.
+pub(super) struct FileView<'a> {
+    pub cached: &'a FileIndex,
+    checked: BTreeSet<PathBuf>,
+    current: FileIndex,
+}
+
+impl FileView<'_> {
+    fn check(&mut self, rule: &Rule, path: &Path) {
+        if self.checked.contains(path) { return; }
+        let observed = rule.allowed_directory(path.parent().unwrap_or(&rule.base)).and_then(|allowed| {
+            if allowed { rule.file_metadata(path) } else { Ok(None) }
+        });
+        match observed {
+            Ok(Some(meta)) if self.cached.has_version(path, &meta) => return,
+            Ok(Some(meta)) => self.current.insert(vec![(path.to_owned(), meta)]),
+            Ok(None) if self.cached.metadata(path).is_none() => return,
+            Ok(None) => {}
+            Err(_) => {
+                self.current.complete = false;
+                // The worker already removed an unreadable path and owns its
+                // retry schedule. Drop the point probe once that happens.
+                if self.cached.metadata(path).is_none() { return; }
+            }
+        }
+        self.checked.insert(path.to_owned());
+    }
+
+    pub fn complete(&self) -> bool { self.cached.complete && self.current.complete }
+
+    pub fn entry(&self, path: &Path) -> Option<(&PathBuf, &Metadata)> {
+        if self.checked.contains(path) { self.current.entry(path) } else { self.cached.entry(path) }
+    }
+
+    pub fn metadata(&self, path: &Path) -> Option<&Metadata> { self.entry(path).map(|(_, meta)| meta) }
+
+    pub fn fresh(&self, from: Option<SystemTime>, through: SystemTime) -> impl Iterator<Item = (&PathBuf, &Metadata, SystemTime)> {
+        self.cached.fresh_between(from, through).filter(|(p, _, _)| !self.checked.contains(*p))
+            .chain(self.current.fresh_between(from, through))
+    }
+
+    pub fn older(&self, now: SystemTime, window: Duration) -> impl Iterator<Item = &PathBuf> + Clone {
+        self.cached.older(now, window).filter(|p| !self.checked.contains(*p))
+            .chain(self.current.older(now, window))
+    }
+}
+
+// Evidence path keyed by indexed rule; companion outputs also name the
+// primary transcript that proved ownership on the previous evaluation.
+pub(super) type WorkingFiles = BTreeMap<(usize, PathBuf), Option<PathBuf>>;
 
 #[derive(Default)]
 struct Pending {
@@ -375,6 +460,47 @@ impl History {
         self.index.read().unwrap()
     }
 
+    pub fn for_evaluation<'a>(&self, index: &'a [FileIndex], active: &WorkingFiles,
+                              unpublished: &mut BTreeSet<(usize, PathBuf)>, now: SystemTime,
+                              cutoff: Option<SystemTime>) -> Vec<FileView<'a>> {
+        let mut views: Vec<_> = index.iter().map(|cached| FileView {
+            cached, checked: BTreeSet::new(), current: FileIndex { complete: true, ..FileIndex::default() },
+        }).collect();
+        let Some(changes) = &self.changes else { return views }; // read() already walked these rules.
+        // Keep observing a locally discovered replacement or Stop until the
+        // background index catches up, even if the lid opens in the meantime.
+        let previous = std::mem::take(unpublished);
+        for (i, path) in &previous { views[*i].check(&self.rules[*i], path); }
+        for ((i, path), owner) in active {
+            let rule = &self.rules[*i];
+            let mtime = index[*i].metadata(path).and_then(|m| m.modified().ok());
+            if mtime.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age <= rule.window)
+                && cutoff.is_none_or(|since| t >= since)) { continue; }
+            views[*i].check(rule, path);
+            if let (Some(i), Some(primary)) = (rule.output_for, owner) {
+                let primary_rule = &self.rules[i];
+                views[i].check(primary_rule, primary);
+                if primary_rule.lookup_sessions
+                    && let Some(parent) = super::qoder_receipts::sidechain_parent(&primary_rule.base, primary) {
+                    views[i].check(primary_rule, &parent);
+                }
+            }
+        }
+        for (i, view) in views.iter().enumerate() {
+            for path in &view.checked {
+                let key = (i, path.clone());
+                if !previous.contains(&key) {
+                    let base = &self.rules[i].base;
+                    if let (Ok(root), Ok(rel)) = (base.canonicalize(), path.strip_prefix(base)) {
+                        changes.record(&root.join(rel), false, false);
+                    }
+                }
+                unpublished.insert(key);
+            }
+        }
+        views
+    }
+
     pub fn reset_sleep_check(&mut self) {
         self.sleep_check = None;
     }
@@ -456,7 +582,7 @@ fn roots(rules: &[Rule]) -> Vec<Option<Root>> {
     rules
         .iter()
         .map(|r| {
-            if r.output_for.is_some() && !r.output_directories(&r.base).unwrap_or(false) {
+            if r.output_for.is_some() && !r.allowed_directory(&r.base).unwrap_or(false) {
                 return None;
             }
             let path = r.base.canonicalize().ok()?;
@@ -475,6 +601,83 @@ fn roots(rules: &[Rule]) -> Vec<Option<Root>> {
 const ROOT_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_SCAN_RETRY: Duration = Duration::from_secs(300);
+
+fn same_version(old: &Metadata, new: &Metadata) -> bool {
+    old.dev() == new.dev() && old.ino() == new.ino() && old.len() == new.len()
+        && old.mode() == new.mode() && old.uid() == new.uid() && old.modified().ok() == new.modified().ok()
+}
+
+// macOS may defer an append event until close. Probe *known* filenames,
+// including cold rollouts, between ordinary events. Bound each batch so a
+// large archive cannot monopolize the worker ahead of a pending sleep check.
+const PROBE_BATCH: usize = 128;
+
+struct MetadataProbe {
+    interval: Duration,
+    at: Instant,
+    after: Option<PathBuf>,
+    through: Option<PathBuf>,
+}
+
+impl MetadataProbe {
+    fn new(now: Instant, window: Duration) -> Self {
+        Self {
+            interval: (window / 3).clamp(Duration::from_millis(250), Duration::from_secs(30)),
+            at: now,
+            after: None,
+            through: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.at = Instant::now() + self.interval;
+        self.after = None;
+        self.through = None;
+    }
+
+    fn refresh(&mut self, rule: &Rule, index: &RwLock<Vec<FileIndex>>, i: usize) -> bool {
+        let batch: Vec<_> = {
+            let state = index.read().unwrap();
+            if self.after.is_none() {
+                self.through = state[i].by_path.last_key_value().map(|(p, _)| p.clone());
+            }
+            let start = self.after.as_deref().map_or(Unbounded, Excluded);
+            let end = self.through.as_deref().map_or(Unbounded, Included);
+            state[i].by_path.range::<Path, _>((start, end)).take(PROBE_BATCH)
+                .map(|(path, meta)| (path.clone(), meta.clone())).collect()
+        };
+        // Freeze the upper bound on each pass. Files created during a pass
+        // cannot indefinitely postpone checking its lexically earlier files again.
+        if batch.len() == PROBE_BATCH && batch.last().map(|(p, _)| p) != self.through.as_ref() {
+            self.after = batch.last().map(|(p, _)| p.clone());
+        } else {
+            self.reset();
+        }
+        let mut updates = Vec::new();
+        for siblings in batch.chunk_by(|(a, _), (b, _)| a.parent() == b.parent()) {
+            let parent = siblings[0].0.parent().unwrap_or(&rule.base);
+            let allowed = rule.allowed_directory(parent).map_err(|e| e.kind());
+            for (path, old) in siblings {
+                let observed = match allowed {
+                    Ok(true) => rule.file_metadata(path).map_err(|e| e.kind()),
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let complete = observed.is_ok();
+                let meta = observed.ok().flatten();
+                if meta.as_ref().is_some_and(|m| same_version(old, m)) {
+                    continue;
+                }
+                let files = meta.map(|m| (path.clone(), m)).into_iter().collect();
+                updates.push(rule.update(path.clone(), files, complete));
+            }
+        }
+        if updates.is_empty() { return false; }
+        let mut state = index.write().unwrap();
+        for update in updates { state[i].apply(update); }
+        true
+    }
+}
 
 struct ScanRetry {
     at: Instant,
@@ -508,21 +711,23 @@ fn watch(
     let mut probe_at = Instant::now();
     let mut stream_retry_at = probe_at;
     let mut retries: Vec<_> = rules.iter().map(|_| ScanRetry::new(probe_at)).collect();
+    let mut probes: Vec<_> = rules.iter().map(|r| MetadataProbe::new(probe_at, r.window)).collect();
     let mut checked = 0;
     let mut reported_check = 0;
     let mut notify = true; // The first baseline is observable even if a rule is unreadable.
     #[cfg(target_os = "macos")]
     let mut stream = None;
     loop {
+        let deadline = probes.iter().map(|probe| probe.at).fold(probe_at, Instant::min);
         let mut p = changes.pending.lock().unwrap();
         while !p.stop
             && !p.rescan
             && !p.receipts_requested
             && p.paths.is_empty()
             && p.requested_check == checked
-            && Instant::now() < probe_at
+            && Instant::now() < deadline
         {
-            let wait = probe_at.saturating_duration_since(Instant::now());
+            let wait = deadline.saturating_duration_since(Instant::now());
             p = changes.wake.wait_timeout(p, wait).unwrap().0;
         }
         if p.stop {
@@ -573,6 +778,7 @@ fn watch(
         let mut replacements = Vec::new();
         for (i, rule) in rules.iter().enumerate().filter(|(i, _)| scan[*i]) {
             let fresh = rule.scan();
+            probes[i].reset();
             retries[i].after_scan(Instant::now(), fresh.complete, full);
             if !index.read().unwrap()[i].same_as(&fresh) {
                 replacements.push((i, fresh));
@@ -597,10 +803,13 @@ fn watch(
             }
             let mut state = index.write().unwrap();
             for (i, directory, update) in updates {
-                published |= state[i].replace(&update.path, update.files);
-                published |= state[i].complete && !update.complete;
-                state[i].complete &= update.complete;
+                published |= state[i].apply(update);
                 if directory && !state[i].complete { retries[i].directory_changed(Instant::now()); }
+            }
+        }
+        for (i, probe) in probes.iter_mut().enumerate() {
+            if !scan[i] && Instant::now() >= probe.at {
+                published |= probe.refresh(&rules[i], &index, i);
             }
         }
         if flush {
@@ -670,6 +879,214 @@ mod tests {
             assert!(Instant::now() < deadline, "file index update timed out");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn watcher_finds_a_resumed_cold_codex_turn_before_close() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let base = root.join(".codex/sessions");
+        let dir = base.join("2026/12/03");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        fs::write(&path, b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"old\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n").unwrap();
+        fs::File::open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(600)).unwrap();
+        let mut src = FileSource::watching(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", base.display()), freshness_window_secs: 3,
+        }]);
+        until(|| !src.evaluate(Utc::now()).working && src.ready());
+        let mut fd = fs::OpenOptions::new().append(true).open(path).unwrap();
+        let mut append = |event| {
+            writeln!(fd, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{event}\"}}}}").unwrap();
+            fd.sync_data().unwrap();
+        };
+        append("task_started");
+        until(|| src.evaluate(Utc::now()).agents == [("Codex".into(), 1)]);
+        append("task_complete");
+        until(|| !src.evaluate(Utc::now()).working);
+        drop(fd);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn watcher_keeps_seeing_progress_on_one_fd_across_freshness_window() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("custom.log");
+        let mut src = FileSource::watching(vec![FileRule {
+            glob: path.display().to_string(), freshness_window_secs: 2,
+        }]);
+        until(|| !src.evaluate(Utc::now()).working && src.ready());
+        let mut fd = fs::File::create(path).unwrap();
+        writeln!(fd, "start").unwrap();
+        // Isolate subsequent held-open writes from native creation-event timing.
+        until(|| src.refresh_for_sleep());
+        assert!(src.evaluate(Utc::now()).working);
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(400));
+            writeln!(fd, "progress").unwrap();
+            fd.sync_data().unwrap();
+            assert!(src.evaluate(Utc::now()).working, "recent writes must survive the original creation window");
+        }
+        until(|| !src.evaluate(Utc::now()).working);
+        drop(fd);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_nested_file_event_cannot_follow_a_replaced_parent_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let base = root.join("history");
+        let dir = base.join("session");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("task.log"), "real").unwrap();
+        let rule = Rule::new(&FileRule {
+            glob: format!("{}/**/*.log", base.display()), freshness_window_secs: 60,
+        });
+        let outside = root.join("outside");
+        fs::rename(&dir, &outside).unwrap();
+        symlink(&outside, &dir).unwrap();
+        let update = rule.changed(Path::new("session/task.log"), false).unwrap();
+        assert!(update.complete && update.files.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_sparse_write_at_the_ttl_or_battery_boundary_uses_the_current_turn() {
+        use std::io::Write;
+        for (cutoff, finished) in [(false, false), (true, false), (false, true), (true, true)] {
+            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let dir = root.join(".codex/sessions");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("chat.jsonl");
+            fs::write(&path, b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"chat\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n").unwrap();
+            let now = Utc::now();
+            let started = now - chrono::Duration::seconds(59);
+            fs::File::open(&path).unwrap().set_modified(started.into()).unwrap();
+            let mut src = FileSource::watching(vec![FileRule {
+                glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: if cutoff { 180 } else { 60 },
+            }]);
+            until(|| src.evaluate(now).working && src.ready());
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let record = if finished {
+                r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#
+            } else {
+                r#"{"type":"response_item","payload":{"type":"function_call_output"}}"#
+            };
+            writeln!(file, "{record}").unwrap();
+            file.sync_data().unwrap();
+            let tick = now + chrono::Duration::seconds(2);
+            let since = cutoff.then_some(now - chrono::Duration::seconds(1));
+            assert_eq!(src.evaluate_with_cutoff(tick, &[], since).working, !finished,
+                "a sparse append just before cutoff={cutoff} must reflect its actual turn");
+            assert_eq!(src.evaluate(tick).working, !finished,
+                "opening the lid cannot undo the latest observation");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_expiring_companion_checks_its_owning_transcript_too() {
+        use std::io::Write;
+        for cancel in [false, true] {
+            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let brain = root.join(".gemini/antigravity-cli/brain");
+            let dir = brain.join("chat/.system_generated");
+            fs::create_dir_all(dir.join("logs")).unwrap();
+            fs::create_dir(dir.join("tasks")).unwrap();
+            let primary = dir.join("logs/transcript.jsonl");
+            let output = dir.join("tasks/task-7.log");
+            fs::write(&primary, b"{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"RUNNING\",\"content\":\"Tool is running as a background task with task id: chat/task-7\"}\n").unwrap();
+            fs::write(&output, "start\n").unwrap();
+            let now = Utc::now();
+            let age = |path: &Path, secs| {
+                fs::File::open(path).unwrap().set_modified((now - chrono::Duration::seconds(secs)).into()).unwrap();
+            };
+            age(&primary, 600);
+            age(&output, 59);
+            let mut src = FileSource::watching(vec![FileRule {
+                glob: brain.join("*/.system_generated/logs/transcript.jsonl").display().to_string(),
+                freshness_window_secs: 60,
+            }]);
+            until(|| src.evaluate(now).working && src.ready());
+            let mut fd = fs::OpenOptions::new().append(true).open(output).unwrap();
+            writeln!(fd, "progress").unwrap();
+            fd.sync_data().unwrap();
+            let mut owner = fs::OpenOptions::new().append(true).open(primary).unwrap();
+            if cancel {
+                writeln!(owner, "{{\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"CANCELED\"}}").unwrap();
+                owner.sync_data().unwrap();
+            }
+            let report = src.evaluate(now + chrono::Duration::seconds(2));
+            assert_eq!(report.working, !cancel, "late output only belongs to a live turn");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_live_tick_accepts_writes_during_sampling_and_rejects_future_timestamps() {
+        use std::io::Write;
+        for future in [false, true] {
+            let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            fs::create_dir(&root).unwrap();
+            let path = root.join("progress.log");
+            fs::write(&path, "started").unwrap();
+            let tick = Utc::now();
+            fs::File::open(&path).unwrap().set_modified((tick - chrono::Duration::seconds(61)).into()).unwrap();
+            let mut src = FileSource::watching(vec![FileRule {
+                glob: path.display().to_string(), freshness_window_secs: 60,
+            }]);
+            until(|| src.evaluate(tick - chrono::Duration::seconds(2)).working && src.ready());
+            let mut fd = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(fd, "progress").unwrap();
+            fd.sync_data().unwrap();
+            if future {
+                fd.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+            }
+            assert!(fd.metadata().unwrap().modified().unwrap() > SystemTime::from(tick) + Duration::from_micros(1));
+            assert_eq!(src.evaluate_live_with_cutoff(tick, &[], None).working, !future);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn metadata_pass_reconciles_replacements_deletes_and_symlinks_across_batches() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("history");
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        for i in 0..PROBE_BATCH + 4 {
+            fs::write(dir.join(format!("log-{i:04}.log")), "log").unwrap();
+        }
+        let replaced = dir.join("replacement.log");
+        let linked = dir.join("nested/progress.log");
+        let deleted = dir.join("deleted.log");
+        for path in [&replaced, &linked, &deleted] { fs::write(path, "log").unwrap(); }
+        let rule = Rule::new(&FileRule { glob: format!("{}/**/*.log", dir.display()), freshness_window_secs: 60 });
+        let index = RwLock::new(vec![rule.scan()]);
+        fs::rename(&replaced, root.join("previous")).unwrap();
+        fs::write(&replaced, "new").unwrap();
+        let new = fs::metadata(&replaced).unwrap();
+        fs::remove_file(&deleted).unwrap();
+        fs::rename(dir.join("nested"), root.join("outside")).unwrap();
+        symlink(root.join("outside"), dir.join("nested")).unwrap();
+        let mut probe = MetadataProbe::new(Instant::now(), rule.window);
+        let mut pass = || {
+            let mut changed = probe.refresh(&rule, &index, 0);
+            assert!(probe.after.is_some(), "the first batch yields before the tail");
+            while probe.after.is_some() { changed |= probe.refresh(&rule, &index, 0); }
+            changed
+        };
+        assert!(pass());
+        assert!(!pass(), "an unchanged sweep must not publish");
+        let state = index.read().unwrap();
+        assert!(state[0].has_version(&replaced, &new));
+        assert!(state[0].metadata(&deleted).is_none());
+        assert!(state[0].metadata(&linked).is_none());
+        assert!(state[0].complete);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

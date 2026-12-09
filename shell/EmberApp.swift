@@ -318,8 +318,6 @@ final class SettingsModel: ObservableObject {
                 integrationMessage = L("Integration removed.")
             } else {
                 switch tool {
-                case "codex":
-                    integrationMessage = L("Integration settings saved. To review and trust Ember’s command, enter /hooks in Codex CLI or open Hooks settings in the desktop app.")
                 case "qoder":
                     integrationMessage = L("Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check.")
                 case "antigravity":
@@ -490,12 +488,8 @@ struct SettingsView: View {
                         Text(name)
                         Spacer()
                         if let configured = state?.installed {
-                            if !enabled {
-                                Text(configured ? L("Connected · events ignored") : L("Auto-detection off"))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            } else if configured {
-                                Text(state?.last_event_at == nil ? L("Configured") : L("Event received"))
-                                    .font(.caption).foregroundStyle(.secondary)
+                            if let label = state?.label(enabled: enabled) {
+                                Text(label).font(.caption).foregroundStyle(.secondary)
                             }
                             Button(configured ? L("Disconnect") : L("Connect")) {
                                 Task { await settings.changeIntegration(id, remove: configured) }
@@ -506,6 +500,9 @@ struct SettingsView: View {
                         } else {
                             Text(settings.updatingIntegrations ? L("Loading…") : L("Unknown status")).foregroundStyle(.secondary)
                         }
+                    }
+                    if enabled, let warning = state?.warning {
+                        Text(warning).font(.callout).textSelection(.enabled)
                     }
                 }
                 if model.service != .current { Text(L("Enable or update Ember’s background service to connect a tool.")).font(.callout) }

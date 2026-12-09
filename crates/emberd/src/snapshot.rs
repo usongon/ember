@@ -30,7 +30,7 @@ mod tests {
             idle_protected: Some(false), blocked_reason: None, manual_until: None, battery_threshold: Some(20),
             status, hold: matches!(status, Status::Holding | Status::Grace),
             reasons: vec![], agents: vec![], manual: ManualMode::Auto,
-            battery: BatteryStatus { percent: Some(80), charging: Some(true), present: Some(true), stale: false, veto: false },
+            battery: BatteryStatus { percent: Some(80), charging: Some(true), discharging: Some(false), present: Some(true), stale: false, veto: false },
             grace_until: None, desired_disablesleep: false,
             helper: HelperStatus::default(),
             warnings: vec![],
@@ -41,9 +41,11 @@ mod tests {
         let mut old = serde_json::to_value(snap(Status::Idle)).unwrap();
         old.as_object_mut().unwrap().remove("daemon_build");
         old["helper"].as_object_mut().unwrap().remove("build");
+        old["battery"].as_object_mut().unwrap().remove("discharging");
         let decoded: StateSnapshot = serde_json::from_value(old).unwrap();
         assert_eq!(decoded.daemon_build, None);
         assert_eq!(decoded.helper.build, None);
+        assert_eq!(decoded.battery.discharging, None);
     }
     #[test]
     fn unchanged_content_no_write_even_if_tick_differs() {

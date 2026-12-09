@@ -239,3 +239,96 @@ fn registered_shell_commands_return_neutral_json_when_ember_is_missing_or_broken
         }
     }
 }
+
+#[test]
+fn codex_default_and_explicit_home_use_native_keys_even_for_linked_dotfiles() {
+    use std::os::unix::fs::symlink;
+    let f = Home::new();
+    let root = f.0.join("actual");
+    let alias = f.0.join(".codex");
+    fs::create_dir(&root).unwrap();
+    symlink(&root, &alias).unwrap();
+    let target = f.0.join("user-hooks");
+    fs::write(&target, "{}").unwrap();
+    symlink(&target, root.join("hooks.json")).unwrap();
+    f.run("codex", "install").unwrap();
+    // Keep one registration to isolate the effect of its key. Diagnostics still report 1/5.
+    let mut hooks = read(&target);
+    hooks["hooks"].as_object_mut().unwrap().retain(|name, _| name == "Stop");
+    fs::write(&target, hooks.to_string()).unwrap();
+    let config = root.join("config.toml");
+    for (explicit, native_home) in [(None, alias.clone()), (Some(alias.as_path()), root.canonicalize().unwrap())] {
+        let key = native_home.join("hooks.json");
+        let text = format!("[hooks.state.\"{}:stop:0:0\"]\ntrusted_hash = \"sha256:aa6e0aabe4e3f83a9c86bc57539dafc5f2d4b435e1dba4c1229866c569291d3b\"\n", key.display());
+        fs::write(&config, &text).unwrap();
+        let s = super::run("codex", super::Action::Status, &f.0, explicit, None).unwrap();
+        let warning = s.warning.unwrap();
+        assert!(warning.contains("1/5") && !warning.contains("/hooks"), "{warning}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+    }
+}
+
+#[test]
+fn codex_snapshot_tracks_changes_without_waiting_for_the_configuration_writer() {
+    use std::time::{Duration, Instant};
+    let f = Home::new();
+    let root = f.0.join(".codex");
+    let hooks = root.join("hooks.json");
+    let config = root.join("config.toml");
+    let now = Instant::now();
+    let mut cache = super::CodexWarning::default();
+    let mut check = |sec| cache.refresh_at(&f.0, None, now + Duration::from_secs(sec));
+    assert!(check(0).is_none());
+    fs::create_dir(&root).unwrap();
+    fs::write(&hooks, "{malformed third-party hook").unwrap();
+    assert!(check(60).is_none());
+    fs::write(&hooks, "{}").unwrap();
+    f.run("codex", "install").unwrap();
+    let lock = fs::File::open(&root).unwrap();
+    lock.lock().unwrap();
+    let message = std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let check = &mut check;
+        scope.spawn(move || { let _ = sender.send(check(120)); });
+        let result = receiver.recv_timeout(Duration::from_secs(2));
+        drop(lock); // Unblock a regressed reader before failing the test.
+        result.expect("the daemon waited on the Codex configuration writer").unwrap()
+    });
+    assert!(message.starts_with(super::CODEX_WARNING_PREFIX) && message.contains("/hooks"));
+    fs::write(&config, "[features]\nhooks = false\n").unwrap();
+    assert_eq!(check(150).as_deref(), Some(message.as_str()));
+    let disabled = check(180).unwrap();
+    assert_ne!(disabled, message);
+    fs::write(&config, "[feature").unwrap();
+    assert!(check(240).unwrap().contains("config.toml"));
+    fs::write(&hooks, "{malformed secret-hook-arguments").unwrap();
+    let malformed = check(300).unwrap();
+    assert!(malformed.contains("hooks.json") && !malformed.contains("secret"));
+    fs::remove_file(&hooks).unwrap();
+    assert!(check(360).is_none());
+}
+
+#[test]
+fn passive_codex_configuration_reads_are_bounded_and_reject_named_pipes() {
+    let f = Home::new();
+    let path = f.0.join("config.toml");
+    fs::File::create(&path).unwrap().set_len(5 * 1024 * 1024).unwrap();
+    assert!(super::read_status_file(&path).is_err());
+    fs::remove_file(&path).unwrap();
+    let created = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(created.success());
+    assert!(super::read_status_file(&path).is_err());
+}
+
+#[test]
+fn codex_reference_approvals_apply_to_the_native_v1_commands_only() {
+    // When changing these definitions, obtain the new reference values via Codex
+    // hooks/list on an isolated, untrusted installation before updating this fixture.
+    let command = r#"/bin/sh -c 'if [ -x /usr/local/bin/ember ]; then /usr/local/bin/ember hook codex >/dev/null 2>&1; else /bin/cat >/dev/null; fi; printf "%s\n" "$1"' ember-lifecycle-v1 '{}'"#;
+    for &event in super::CODEX {
+        assert_eq!(
+            super::handler("codex", event),
+            json!({"type":"command", "command":command, "timeout":if event == "Interrupt" { 1 } else { 2 }}),
+        );
+    }
+}

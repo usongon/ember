@@ -52,6 +52,7 @@ fn periodic_task_output_keeps_lid_protection_until_the_task_stalls() {
     let battery = BatteryStatus {
         present: Some(true),
         charging: Some(false),
+        discharging: Some(true),
         percent: Some(91),
         stale: false,
         veto: false,

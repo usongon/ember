@@ -54,7 +54,7 @@
 "Integration removed." = "Integration removed.";
 "Integration settings saved. In Antigravity, open Customizations → Installed and check that Ember is enabled, or enter /hooks in the CLI." = "Integration settings saved. In Antigravity, open Customizations → Installed and check that Ember is enabled, or enter /hooks in the CLI.";
 "Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check." = "Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check.";
-"Integration settings saved. To review and trust Ember’s command, enter /hooks in Codex CLI or open Hooks settings in the desktop app." = "Integration settings saved. To review and trust Ember’s command, enter /hooks in Codex CLI or open Hooks settings in the desktop app.";
+"Review hooks" = "Review hooks";
 "Integration settings saved." = "Integration settings saved.";
 "Invalid settings. Sleep is allowed." = "Invalid settings. Sleep is allowed.";
 "Keep running with the lid closed" = "Keep running with the lid closed";

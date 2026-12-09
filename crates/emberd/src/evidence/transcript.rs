@@ -708,7 +708,7 @@ impl Transcripts {
         &mut self,
         candidates: Vec<PathBuf>,
         base: &Path,
-        files: &super::history::FileIndex,
+        files: &super::history::FileView<'_>,
         output: &Path,
         task: &str,
         now: DateTime<Utc>,

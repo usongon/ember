@@ -162,11 +162,13 @@ fn cmd_doctor() {
             for r in &d.file_rules {
                 println!("  [{}{}] {}", if r.base_exists { "在" } else { "缺" }, if r.fresh { "/活" } else { "" }, r.glob);
             }
-            warnings = d.warnings;
+            // The daemon caches the Codex warning. Doctor checks both files again below,
+            // including when the user's most recent review cleared the warning.
+            warnings = d.warnings.into_iter().filter(|w| !w.starts_with(emberd::integrations::CODEX_WARNING_PREFIX)).collect();
         }
-        _ => println!("daemon 未运行，无法 doctor"),
+        _ => println!("{}", ui_language::text("The Ember daemon is unavailable.", "daemon 未运行，无法 doctor")),
     }
-    println!("官方任务事件接入：");
+    println!("{}", ui_language::text("Task event integrations:", "官方任务事件接入："));
     warnings.extend(integration_status(false));
     print_warnings(&warnings);
 }
@@ -238,18 +240,28 @@ fn integration_status(json: bool) -> Vec<String> {
         let enabled = cfg.as_ref().ok().map(|cfg| !cfg.disabled_presets.iter().any(|id| id == tool));
         let registration = integrations::status(tool);
         if enabled == Some(false) && (registration.as_ref().is_ok_and(|r| r.found > 0) || last.is_some()) {
-            warnings.push(format!("{tool} 已被 disabled_presets 禁用。Ember 会忽略该工具的官方任务事件（Hook）。"));
+            warnings.push(if ui_language::english_ui() {
+                format!("{tool} is disabled by disabled_presets. Ember ignores its hook events.")
+            } else { format!("{tool} 已被 disabled_presets 禁用。Ember 会忽略该工具的官方任务事件（Hook）。") });
+        } else if let Ok(r) = &registration && let Some(warning) = &r.warning {
+            warnings.push(warning.clone());
         }
         if json {
             let mut status = match registration {
-                Ok(registration) => serde_json::json!({"installed": registration.installed(), "last_event_at": last}),
+                Ok(registration) => {
+                    let mut row = serde_json::json!({"installed": registration.installed(), "last_event_at": last});
+                    if let Some(w) = registration.warning { row["warning"] = w.into(); }
+                    row
+                }
                 Err(error) => serde_json::json!({"error": error}),
             };
             status["preset_enabled"] = serde_json::json!(enabled);
             all.insert(tool.into(), status);
         } else {
             println!("{}", registration.map(|r| r.message(tool)).unwrap_or_else(|e| e));
-            if let Some(at) = last { println!("  最近一次收到事件：{at}"); }
+            if let Some(at) = last {
+                println!("  {} {at}", ui_language::text("Last event received:", "最近一次收到事件："));
+            }
         }
     }
     if json { println!("{}", serde_json::Value::Object(all)); }
@@ -269,12 +281,17 @@ fn cmd_integrate(args: &[String]) {
         [tool, flag] if flag == "--remove" => (tool, "remove"),
         _ => fail("用法：ember integrate <antigravity|codex|qoder> [--remove] 或 ember integrate status [--json]"),
     };
-    integrations::configure(tool, action).unwrap_or_else(|e| fail(e));
+    let registration = integrations::configure_status(tool, action).unwrap_or_else(|e| fail(e));
     if action == "remove" {
         emberd::hooks::clear_tool(&paths::runtime_dir(), tool).unwrap_or_else(|e| fail(e));
-        println!("已移除接入。");
+        println!("{}", ui_language::text("Integration removed.", "已移除接入。"));
     } else {
-        println!("接入设置已保存。{}", integrations::guidance(tool));
+        println!("{}", ui_language::text("Integration settings saved.", "接入设置已保存。"));
+        if let Some(w) = registration.warning {
+            println!("{w}");
+        } else if tool != "codex" {
+            println!("{}", integrations::guidance(tool));
+        }
     }
     kick();
 }

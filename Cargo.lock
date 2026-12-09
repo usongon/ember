@@ -61,7 +61,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "ember-helper"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "ember-proto",
  "serde_json",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "ember-proto"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "serde",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "emberd"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "ember-proto",

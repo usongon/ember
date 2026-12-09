@@ -54,7 +54,7 @@
 "Integration removed." = "已移除接入。";
 "Integration settings saved. In Antigravity, open Customizations → Installed and check that Ember is enabled, or enter /hooks in the CLI." = "接入设置已保存。在 Antigravity 的 Customizations → Installed 确认 Ember 已启用，或在 CLI 输入 /hooks 检查。";
 "Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check." = "接入设置已保存。使用 Qoder IDE 或 JetBrains 插件时，请重启编辑器。使用 Qoder CLI 时，请在受信任的工作目录输入 /hooks 查看。";
-"Integration settings saved. To review and trust Ember’s command, enter /hooks in Codex CLI or open Hooks settings in the desktop app." = "接入设置已保存。在 Codex CLI 输入 /hooks，或打开桌面端的 Hooks 设置，查看并信任 Ember 的命令。";
+"Review hooks" = "检查 Hook";
 "Integration settings saved." = "接入设置已保存。";
 "Invalid settings. Sleep is allowed." = "设置有误，已允许休眠";
 "Keep running with the lid closed" = "合盖时继续运行";

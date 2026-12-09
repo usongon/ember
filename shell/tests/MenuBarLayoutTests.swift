@@ -136,6 +136,9 @@ private final class ClickProbe: NSView {
             require(settings.integrations[tool]?.installed == false, "initial \(tool) integration status")
             await settings.changeIntegration(tool, remove: false)
             require(settings.integrations[tool]?.installed == true, "install \(tool): \(settings.integrationMessage)")
+            if tool == "codex" {
+                require(settings.integrations[tool]?.warning?.contains("/hooks") == true, "missing Codex review guidance")
+            }
             require(!settings.updatingIntegrations && !settings.integrationMessage.isEmpty, "install result missing")
             require(settings.draft == unsaved && settings.dirty, "install lost unsaved preferences")
             await settings.changeIntegration(tool, remove: true)

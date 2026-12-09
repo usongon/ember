@@ -8,10 +8,12 @@ pub(super) struct BatteryReading {
     pub present: i32,
     pub capacity: i32,
     pub maximum: i32,
+    pub current_ma: i64,
 }
 
 unsafe extern "C" {
     pub(super) fn ember_battery() -> BatteryReading;
+    pub(super) fn ember_instant_battery_current() -> i64;
     fn ember_lid_closed() -> i32;
     fn ember_external_display() -> i32;
     fn ember_thermal_state() -> i32;

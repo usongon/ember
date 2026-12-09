@@ -158,8 +158,17 @@ struct LiveStatus: Decodable {
 struct IntegrationStatus: Decodable {
     let installed: Bool?
     let error: String?
+    let warning: String?
     let last_event_at: String?
     let preset_enabled: Bool?
+
+    func label(enabled: Bool) -> String? {
+        guard let installed else { return nil }
+        if !enabled { return installed ? L("Connected · events ignored") : L("Auto-detection off") }
+        if installed && last_event_at != nil { return L("Event received") }
+        if warning != nil { return L("Review hooks") }
+        return installed ? L("Configured") : nil
+    }
 }
 
 enum EmberCLI {

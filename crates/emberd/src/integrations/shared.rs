@@ -1,6 +1,6 @@
 //! Codex and Qoder both accept an object of events under the top-level "hooks" key.
 use crate::ui_language;
-use super::{Action, MARKER, handler, read_file, write_atomic};
+use super::{Action, MARKER, handler, read_file, read_status_file, write_atomic};
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
@@ -96,10 +96,11 @@ fn owned_group(raw: &RawValue, event: &str, expected: &Value) -> io::Result<bool
 pub(super) fn configure(
     path: &Path,
     tool: &str,
-    roster: &[&str],
+    roster: &[&'static str],
     action: Action,
+    mut registered: impl FnMut(&'static str, usize),
 ) -> io::Result<usize> {
-    let before = read_file(path)?;
+    let before = if action == Action::Status && tool == "codex" { read_status_file(path)? } else { read_file(path)? };
     let mut root: Fields = serde_json::from_str(before.as_deref().unwrap_or("{}"))?;
     let mut events: Fields = serde_json::from_str(root.get("hooks").map_or("{}", RawValue::get))?;
     let mut found = 0;
@@ -110,18 +111,20 @@ pub(super) fn configure(
         let expected = json!({"hooks":[handler(tool, event)]});
         let mut present = false;
         let mut kept = Vec::new();
-        for group in groups {
+        for (index, group) in groups.into_iter().enumerate() {
             if owned_group(&group, event, &expected)? {
                 present = true;
                 if action == Action::Remove {
                     continue;
                 }
+                registered(event, index);
             }
             kept.push(group);
         }
         match (action, present) {
             (Action::Install, false) => {
                 let text = serde_json::to_string_pretty(&expected)?.replace('\n', "\n      ");
+                registered(event, kept.len());
                 kept.push(RawValue::from_string(text)?);
                 found += 1;
             }
