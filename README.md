@@ -2,7 +2,7 @@
 
 Ember is a macOS menu bar app for long-running Claude Code and OpenAI Codex tasks. Start a job and step away. Ember detects activity from your coding tools, keeps your Mac awake while they work, and releases its hold when the work ends. On a MacBook, you can also let a job continue with the lid closed.
 
-**[Download Ember for Apple silicon](https://github.com/usongon/ember/releases/download/v0.0.2.beta/Ember-0.0.2.beta.dmg)** · macOS 13 or later · [Release notes](https://github.com/usongon/ember/releases/tag/v0.0.2.beta) · [简体中文](README.zh-CN.md)
+**[Download Ember for Apple silicon](https://github.com/usongon/ember/releases/download/v0.0.3.beta/Ember-0.0.3.beta.dmg)** · macOS 13 or later · [Release notes](https://github.com/usongon/ember/releases/tag/v0.0.3.beta) · [简体中文](README.zh-CN.md)
 
 ![Ember’s menu bar panel showing an active Codex session and permission to close the lid](assets/screenshots/menu-en.png)
 
@@ -64,7 +64,7 @@ ember integrate codex          # Connect Codex (also accepts qoder or antigravit
 ember integrate codex --remove # Disconnect Codex
 ```
 
-Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build the [published beta](https://github.com/usongon/ember/tree/v0.0.2.beta) from source, check out its tag and run `./scripts/build-dmg.sh` on a Mac with Rust and Xcode 26 or later. The DMG is written to `dist/`.
+Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build the [published beta](https://github.com/usongon/ember/tree/v0.0.3.beta) from source, check out its tag and run `./scripts/build-dmg.sh` on a Mac with Rust and Xcode 26 or later. The DMG is written to `dist/`.
 
 ## License
 

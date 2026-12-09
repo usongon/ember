@@ -2,7 +2,7 @@
 
 Ember 是个 Mac 菜单栏小工具。你让 Codex 或 Claude Code 跑长任务时，只要 Ember 检测到它还在工作，就会让 Mac 保持唤醒。你可以离开键盘，让任务接着跑。等任务结束，Mac 什么时候休眠，照常由系统决定。
 
-**[下载 Ember 0.0.2.beta](https://github.com/usongon/ember/releases/download/v0.0.2.beta/Ember-0.0.2.beta.dmg)** · 适用于 Apple 芯片、macOS 13 或更高版本 · [English](README.md)
+**[下载 Ember 0.0.3.beta](https://github.com/usongon/ember/releases/download/v0.0.3.beta/Ember-0.0.3.beta.dmg)** · 适用于 Apple 芯片、macOS 13 或更高版本 · [English](README.md)
 
 ![Ember 菜单栏面板，显示 Codex 正在运行一个会话，合盖后仍可运行](assets/screenshots/menu.png)
 
@@ -66,7 +66,7 @@ ember integrate codex              # 接入 Codex，也可以换成 qoder 或 an
 ember integrate codex --remove     # 移除 Codex 的接入
 ```
 
-自定义识别规则放在 `~/Library/Application Support/ember/config.toml`。要从源码构建[本页的发布版本](https://github.com/usongon/ember/tree/v0.0.2.beta)，请先检出对应标签，在装好 Rust 和 Xcode 26 或更高版本的 Mac 上运行 `./scripts/build-dmg.sh`，生成的 DMG 在 `dist/`。
+自定义识别规则放在 `~/Library/Application Support/ember/config.toml`。要从源码构建[本页的发布版本](https://github.com/usongon/ember/tree/v0.0.3.beta)，请先检出对应标签，在装好 Rust 和 Xcode 26 或更高版本的 Mac 上运行 `./scripts/build-dmg.sh`，生成的 DMG 在 `dist/`。
 
 ## 许可
 
