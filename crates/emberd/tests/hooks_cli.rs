@@ -264,8 +264,69 @@ fn qoder_observes_normal_completion_failures_and_explicit_interrupt() {
         assert!(f.state("qoder").active);
         f.event("qoder", json!({"hook_event_name":name, "session_id":id, "is_interrupt":true, "reason":"other",
             "error_type":"server_error", "last_assistant_message":"private", "stop_hook_active":true}));
-        assert!(!f.state("qoder").active);
+        let stopped = f.state("qoder");
+        assert!(!stopped.active);
+        let record = serde_json::to_value(&stopped).unwrap();
+        assert_eq!(record.get("qoder_turn_stop"), (name == "Stop").then_some(&Value::Bool(true)));
+        f.event("qoder", json!({"hook_event_name":"PostToolUse", "session_id":id}));
+        assert_eq!(f.state("qoder"), stopped);
+        if name != "Stop" {
+            f.event("qoder", json!({"hook_event_name":"Stop", "session_id":id}));
+            assert_eq!(f.state("qoder"), stopped, "a trailing Stop must preserve {name}");
+        }
     }
+}
+
+#[test]
+fn legacy_qoder_stop_stays_authoritative_until_a_new_start() {
+    let f = Home::new();
+    let dir = f.runtime().join("hooks/qoder");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("71.json"); // hex encoding of the session ID "q"
+    let legacy = json!({"tool":"qoder","session_id":"q","active":false,
+        "observed_at":Utc::now() - Duration::seconds(1),"turn_id":null});
+    fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let saved = f.state("qoder");
+    assert_eq!(serde_json::to_value(&saved).unwrap(), legacy);
+    let event = |name| json!({"hook_event_name":name,"session_id":"q"});
+    f.event("qoder", event("Stop"));
+    assert_eq!(f.state("qoder"), saved);
+    f.event("qoder", event("UserPromptSubmit"));
+    let active = f.state("qoder");
+    assert!(active.active);
+    assert_eq!(serde_json::to_value(&active).unwrap()["qoder_hard_stop_at"], legacy["observed_at"]);
+    f.event("qoder", event("Stop"));
+    let current: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(current["qoder_turn_stop"], true);
+    assert_eq!(current["qoder_hard_stop_at"], legacy["observed_at"]);
+    assert_eq!(current["active"], false);
+}
+
+#[test]
+fn qoder_callback_preserves_the_previous_hard_stop_even_after_its_active_hook_expires() {
+    let f = Home::new();
+    let event = |name| json!({"hook_event_name":name,"session_id":"q"});
+    f.event("qoder", event("SessionEnd"));
+    let hard_stop = f.state("qoder");
+    for name in ["UserPromptSubmit", "PostToolUse"] {
+        f.event("qoder", event(name));
+        let callback = f.state("qoder");
+        assert!(callback.active);
+        let record = serde_json::to_value(&callback).unwrap();
+        assert_eq!(record["qoder_hard_stop_at"], json!(hard_stop.observed_at));
+        assert!(record.get("qoder_turn_stop").is_none());
+    }
+    let later = Utc::now() + Duration::minutes(20);
+    for _ in 0..2 {
+        let guards = emberd::hooks::read_for_activity(&f.runtime(), later, 900, &[], |stop| {
+            !stop.active && stop.observed_at == hard_stop.observed_at
+        });
+        assert_eq!(guards, [hard_stop.clone()]);
+    }
+    f.event("qoder", event("Stop"));
+    let next_stop = serde_json::to_value(f.state("qoder")).unwrap();
+    assert_eq!(next_stop["qoder_turn_stop"], true);
+    assert_eq!(next_stop["qoder_hard_stop_at"], json!(hard_stop.observed_at));
 }
 
 #[test]

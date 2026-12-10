@@ -28,6 +28,8 @@ fn periodic_task_output_keeps_lid_protection_until_the_task_stalls() {
         .set_modified(start.into())
         .unwrap();
     let hook = HookState {
+        qoder_turn_stop: false,
+        qoder_hard_stop_at: None,
         tool: "antigravity".into(),
         session_id: "chat".into(),
         turn_id: None,

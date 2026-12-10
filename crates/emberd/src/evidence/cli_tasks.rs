@@ -6,7 +6,7 @@ use crate::config::FileRule;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::{
     env, fs,
     os::unix::fs::MetadataExt,
@@ -137,46 +137,49 @@ pub(super) fn buddy_task_id(id: &str) -> bool {
     id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-// Only called on envelopes marked by the harness as task notifications. Read
-// the leading fields, never search a quoted summary or a command's output.
-pub(super) fn retire_notification(content: Option<&RawValue>, tasks: &mut HashMap<String, bool>) {
-    #[derive(Deserialize)]
-    struct Text<'a> {
-        #[serde(borrow)]
-        text: &'a RawValue,
-    }
-    fn terminal(text: &str) -> Option<&str> {
-        let header = text
-            .strip_prefix("\"<task-notification>")?
-            .split("<summary>")
-            .next()?;
-        let element = |open: &str, close: &str| {
-            header
-                .split_once(open)
-                .and_then(|(_, after)| after.split_once(close).map(|(value, _)| value))
-        };
-        match element("<status>", "</status>")? {
-            "completed" | "failed" | "stopped" | "killed" | "cancelled" => {
-                element("<task-id>", "</task-id>")
-            }
-            _ => None,
-        }
-    }
-    let Some(raw) = content.map(RawValue::get) else {
-        return;
+const QODER_NOTIFICATION_PREFIX: &str = concat!(
+    "[SYSTEM NOTIFICATION - NOT USER INPUT]\n",
+    "This is an automated background-task event, NOT a message from the user.\n",
+    "Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\n\n"
+);
+
+// Native notifications put scalar metadata before the free-form summary/result.
+// Read direct envelope elements so a nested or trailing quotation cannot retire work.
+fn terminal_notification(text: &str, format: Format) -> Option<(Option<&str>, Option<&str>)> {
+    let text = if format == Format::Qoder {
+        text.strip_prefix(QODER_NOTIFICATION_PREFIX).unwrap_or(text)
+    } else {
+        text
     };
-    if raw.starts_with('"') {
-        if let Some(id) = terminal(raw) {
-            tasks.remove(id);
+    let mut fields = text.strip_prefix("<task-notification>")?.trim_start();
+    let (mut task, mut agent, mut status) = (None, None, None);
+    while !fields.is_empty() {
+        let (tag, rest) = fields.strip_prefix('<')?.split_once('>')?;
+        if matches!(tag, "summary" | "result" | "/task-notification") {
+            break;
         }
-    } else if let Ok(blocks) = serde_json::from_str::<Vec<Text>>(raw) {
-        for block in blocks {
-            if let Some(id) = terminal(block.text.get()) {
-                tasks.remove(id);
-            }
+        let (value, close) = rest.split_once("</")?;
+        if value.contains('<') {
+            return None;
+        }
+        fields = close.strip_prefix(tag)?.strip_prefix('>')?.trim_start();
+        let slot = match tag {
+            "task-id" => &mut task,
+            "agent-id" => &mut agent,
+            "status" => &mut status,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
+            return None;
         }
     }
+    matches!(
+        status?,
+        "completed" | "failed" | "stopped" | "killed" | "cancelled"
+    )
+    .then_some((task, agent))
 }
+
 pub(super) fn shell_task_id(id: &str) -> bool {
     id.len() == 9
         && id.starts_with('b')
@@ -207,15 +210,47 @@ struct Launch<'a> {
     stopped_task_id: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentLaunch<'a> {
+    is_async: bool,
+    status: &'a str,
+    agent_id: &'a str,
+    task_id: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub(super) struct CliTasks {
-    pub calls: HashMap<String, ShellCall>,
+    pub calls: HashMap<String, NativeCall>,
+    pub qoder_agents: HashMap<String, QoderAgent>,
+    stopped_qoder_tasks: HashMap<String, HashSet<String>>,
+    next_stop_retry: Option<DateTime<Utc>>,
+    pub qoder_turn_start: Option<DateTime<Utc>>,
     pub qoder_paths: HashMap<String, (PathBuf, Option<DateTime<Utc>>)>,
 }
 
+pub(super) struct QoderAgent {
+    pub parent_turn: Option<DateTime<Utc>>,
+    pub time: Option<DateTime<Utc>>,
+    task_id: Option<String>,
+}
+
+pub(super) fn qoder_work_row(kind: &str, content: Option<&RawValue>) -> bool {
+    let Some(content) = content else { return false };
+    serde_json::from_str::<Vec<Block>>(content.get()).is_ok_and(|blocks| {
+        blocks.iter().any(|block| match (kind, block.kind) {
+            ("assistant", "text" | "thinking") => true,
+            ("assistant", "tool_use") => block.id.is_some() && block.name.is_some(),
+            ("user", "tool_result") => block.tool_use_id.is_some(),
+            _ => false,
+        })
+    })
+}
+
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum ShellCall {
-    Launch,
+pub(super) enum NativeCall {
+    Shell,
+    Agent(Option<DateTime<Utc>>),
     Stop,
 }
 
@@ -286,9 +321,111 @@ pub(super) fn qoder_output_hints(line: &[u8]) -> Vec<PathBuf> {
     }
 }
 
-// Match a native shell invocation and its result. An arbitrary tool can return
-// an object with the same keys, so the result alone cannot attest ownership.
+// Match each native tool invocation to its own result. Other tools can return
+// objects with the same fields, so a receipt alone cannot attest ownership.
 impl CliTasks {
+    pub(super) fn retire_notification(
+        &mut self,
+        format: Format,
+        content: Option<&RawValue>,
+        tasks: &mut HashMap<String, bool>,
+    ) {
+        #[derive(Deserialize)]
+        struct Text {
+            text: String,
+        }
+        let mut retire = |text: &str| {
+            if let Some((task, agent)) = terminal_notification(text, format) {
+                if let Some(task) = task {
+                    tasks.remove(task);
+                    self.qoder_paths.remove(task);
+                }
+                if format == Format::Qoder {
+                    self.retire_qoder_agent(task, agent);
+                }
+            }
+        };
+        let Some(raw) = content.map(RawValue::get) else {
+            return;
+        };
+        if raw.starts_with('"') {
+            if let Ok(text) = serde_json::from_str::<String>(raw) {
+                retire(&text);
+            }
+        } else if let Ok(blocks) = serde_json::from_str::<Vec<&RawValue>>(raw) {
+            // One Qoder callback carries one envelope. Subsequent blocks may
+            // contain arbitrary output, including a copy of another envelope.
+            let limit = if format == Format::Qoder {
+                1
+            } else {
+                blocks.len()
+            };
+            for raw in blocks.into_iter().take(limit) {
+                if let Ok(block) = serde_json::from_str::<Text>(raw.get()) {
+                    retire(&block.text);
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear_qoder_agents(&mut self) {
+        self.qoder_agents.clear();
+        self.stopped_qoder_tasks.clear();
+        self.next_stop_retry = None;
+    }
+
+    pub(super) fn retire_qoder_agent(&mut self, task: Option<&str>, agent: Option<&str>) {
+        if let Some(agent) = agent {
+            self.qoder_agents.remove(agent);
+            return;
+        }
+        let Some(task) = task.filter(|id| super::qoder_receipts::agent_task_id(id)) else {
+            return;
+        };
+        if self.qoder_agents.is_empty() {
+            return;
+        }
+        let count = self.qoder_agents.len();
+        self.qoder_agents
+            .retain(|_, agent| agent.task_id.as_deref() != Some(task));
+        if self.qoder_agents.len() == count {
+            // A successful stop names a task. Only agents already present at
+            // this stop can be retired by a task sidecar that appears later.
+            self.stopped_qoder_tasks
+                .insert(task.to_owned(), self.qoder_agents.keys().cloned().collect());
+            self.next_stop_retry = None;
+        }
+    }
+
+    pub(super) fn resolve_stopped_tasks(&mut self, parent: &Path, now: DateTime<Utc>) {
+        if self.stopped_qoder_tasks.is_empty()
+            || self.next_stop_retry.is_some_and(|next| now < next)
+        {
+            return;
+        }
+        let Some(base) = parent
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| p.ends_with(".qoder/projects"))
+        else {
+            return;
+        };
+        self.stopped_qoder_tasks.retain(|task, candidates| {
+            candidates.retain(|agent| self.qoder_agents.contains_key(agent));
+            if candidates.is_empty() {
+                return false;
+            }
+            if let Some(agent) = super::qoder_receipts::stopped_task_agent(base, parent, task) {
+                if candidates.contains(&agent) {
+                    self.qoder_agents.remove(&agent);
+                }
+                return false;
+            }
+            true
+        });
+        self.next_stop_retry = Some(now + chrono::Duration::seconds(1));
+    }
+
     pub(super) fn observe_call(
         &mut self,
         format: Format,
@@ -323,9 +460,15 @@ impl CliTasks {
                         && let Some(id) = block.id
                     {
                         let action = match block.name {
-                            Some("Bash") => ShellCall::Launch,
-                            Some("TaskStop") => ShellCall::Stop,
-                            _ => continue,
+                            Some("Bash") => NativeCall::Shell,
+                            Some("Agent") if format == Format::Qoder && !id.is_empty() => {
+                                NativeCall::Agent(time)
+                            }
+                            Some("TaskStop") => NativeCall::Stop,
+                            _ => {
+                                self.calls.remove(id);
+                                continue;
+                            }
                         };
                         self.calls.insert(id.to_owned(), action);
                     }
@@ -340,16 +483,47 @@ impl CliTasks {
                     if block.is_error {
                         continue;
                     }
-                    let Some(launch) = receipts
-                        .get(index)
-                        .and_then(|raw| serde_json::from_str::<Launch>(raw.get()).ok())
-                    else {
+                    let Some(raw) = receipts.get(index) else {
                         continue;
                     };
-                    if action == ShellCall::Stop {
+                    if let NativeCall::Agent(_) = action {
+                        if let Ok(launch) = serde_json::from_str::<AgentLaunch>(raw.get())
+                            && launch.is_async
+                            && launch.status == "async_launched"
+                            && super::qoder_receipts::valid_agent_id(launch.agent_id)
+                        {
+                            let task_id = launch
+                                .task_id
+                                .filter(|id| super::qoder_receipts::agent_task_id(id));
+                            self.qoder_agents.insert(
+                                launch.agent_id.to_owned(),
+                                QoderAgent {
+                                    time,
+                                    parent_turn: self.qoder_turn_start,
+                                    task_id: task_id.map(str::to_owned),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    let Ok(launch) = serde_json::from_str::<Launch>(raw.get()) else {
+                        continue;
+                    };
+                    if action == NativeCall::Stop {
                         if let Some(task) = launch.stopped_task_id {
                             tasks.remove(task);
                             self.qoder_paths.remove(task);
+                            if format == Format::Qoder {
+                                #[derive(Deserialize)]
+                                struct StopAgent<'a> {
+                                    #[serde(rename = "agentId")]
+                                    agent: Option<&'a str>,
+                                }
+                                let agent = serde_json::from_str::<StopAgent>(raw.get())
+                                    .ok()
+                                    .and_then(|stop| stop.agent);
+                                self.retire_qoder_agent(Some(task), agent);
+                            }
                         }
                         continue;
                     }

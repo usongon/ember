@@ -138,7 +138,11 @@ impl Rule {
         (entries, complete)
     }
 
-    fn matches(&self, path: &Path) -> bool {
+    pub(super) fn qoder_projects(&self) -> Option<&Path> {
+        self.base.ancestors().find(|p| p.ends_with(".qoder/projects"))
+    }
+
+    pub(super) fn matches(&self, path: &Path) -> bool {
         path.strip_prefix(&self.base)
             .is_ok_and(|rel| glob_match(&self.pattern, &rel.to_string_lossy()))
     }
@@ -419,8 +423,8 @@ impl History {
         for (i, config) in rules.iter().enumerate() {
             // The primary remains authoritative for Stops even when an
             // optional temp output directory is temporarily unavailable.
-            primary[i].lookup_sessions = config.glob == "~/.qoder/projects/**/*.jsonl";
-            if primary[i].lookup_sessions {
+            primary[i].lookup_sessions = primary[i].format == Some(Format::Qoder);
+            if config.glob == "~/.qoder/projects/**/*.jsonl" {
                 primary[i].receipts = Some(Arc::default());
             }
             for output in super::background::output_rules(config, &primary[i]) {
@@ -485,6 +489,20 @@ impl History {
                     views[i].check(primary_rule, &parent);
                 }
             }
+        }
+        // Qoder can append a retirement to the quiet parent while the worker
+        // publishes the child's writes first (or leaves an open FD unreported).
+        // Probe each fresh sidechain and its exact parent once before evaluating
+        // either transcript, including on the first tick after a parent Stop.
+        for (rule, view) in self.rules.iter().zip(&mut views) {
+            if !rule.lookup_sessions { continue; }
+            let Some(projects) = rule.qoder_projects() else { continue };
+            let paths: BTreeSet<_> = view.fresh(now.checked_sub(rule.window), now.max(SystemTime::now()))
+                .filter_map(|(child, _, _)| {
+                    let parent = super::qoder_receipts::sidechain_parent(projects, child)?;
+                    rule.matches(&parent).then(|| [child.clone(), parent])
+                }).flatten().collect();
+            for path in paths { view.check(rule, &path); }
         }
         for (i, view) in views.iter().enumerate() {
             for path in &view.checked {
@@ -772,7 +790,7 @@ fn watch(
         // or ordinary fallback polls when the OS event stream is unavailable.
         let scan: Vec<bool> = index.read().unwrap().iter().zip(&retries)
             .enumerate()
-            .map(|(i, (state, retry))| full || (receipts_requested && rules[i].lookup_sessions)
+            .map(|(i, (state, retry))| full || (receipts_requested && rules[i].receipts.is_some())
                 || if state.complete { poll } else { Instant::now() >= retry.at })
             .collect();
         let mut replacements = Vec::new();

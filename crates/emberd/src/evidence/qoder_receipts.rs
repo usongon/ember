@@ -207,10 +207,77 @@ pub(super) fn owned_primary(base: &Path, path: &Path, meta: &Metadata) -> io::Re
         && current.dev() == meta.dev())
 }
 
+pub(super) fn agent_task_id(id: &str) -> bool {
+    id.len() == 17 && id.starts_with('a') && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn valid_agent_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 120 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// TaskStop names the task, while an async Agent launch can name only the
+/// agent. The native session-local task record can link the two identities.
+pub(super) fn stopped_task_agent(base: &Path, parent: &Path, task_id: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Task { task_id: String, session_id: String, agent_id: String }
+
+    let project = parent.parent()?;
+    let session = parent.file_stem()?.to_str()?;
+    if project.parent() != Some(base) || parent.extension()? != "jsonl"
+        || matches!(session, "." | "..") || !agent_task_id(task_id) {
+        return None;
+    }
+    let path = project.join(session).join("subagents").join(format!("task-{task_id}.json"));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !owned_primary(base, &path, &meta).ok()? { return None; }
+    let file = OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path).ok()?;
+    let opened = file.metadata().ok()?;
+    const LIMIT: u64 = 256 * 1024;
+    if !opened.is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino()
+        || opened.uid() != meta.uid() || opened.len() > LIMIT { return None; }
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).ok()? > LIMIT as usize { return None; }
+    let record: Task = serde_json::from_slice(&bytes).ok()?;
+    (record.task_id == task_id && record.session_id == session && valid_agent_id(&record.agent_id))
+        .then_some(record.agent_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn async_task_stop_uses_the_owned_sessions_native_task_mapping() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let base = root.join(".qoder/projects");
+        let project = base.join("project");
+        let workers = project.join("chat/subagents");
+        std::fs::create_dir_all(&workers).unwrap();
+        let parent = project.join("chat.jsonl");
+        std::fs::write(&parent, "").unwrap();
+        let task = "a345496839cbb8529";
+        let agent = "a8d9f9c5603386894";
+        let receipt = workers.join(format!("task-{task}.json"));
+        let body = serde_json::json!({"sessionId":"chat","taskId":task,"agentId":agent,"status":"running","outputPath":"/unrelated/output"});
+        std::fs::write(&receipt, body.to_string()).unwrap();
+        assert_eq!(stopped_task_agent(&base, &parent, task).as_deref(), Some(agent));
+        for (key, value) in [("sessionId", "another"), ("taskId", "a0000000000000000"), ("agentId", "../elsewhere")] {
+            let mut wrong = body.clone();
+            wrong[key] = value.into();
+            std::fs::write(&receipt, wrong.to_string()).unwrap();
+            assert_eq!(stopped_task_agent(&base, &parent, task), None);
+        }
+        let outside = root.join("elsewhere.json");
+        std::fs::write(&outside, body.to_string()).unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        std::os::unix::fs::symlink(&outside, &receipt).unwrap();
+        assert_eq!(stopped_task_agent(&base, &parent, task), None);
+        assert_eq!(stopped_task_agent(&base, &parent, "../../elsewhere"), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn idle_and_repeated_lookups_read_no_history_and_appends_read_only_new_bytes() {

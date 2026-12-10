@@ -22,6 +22,8 @@ Ember detects activity from **Claude Code, OpenAI Codex, Qoder, QwenWork, WorkBu
 
 Ember watches local session logs. In Antigravity, Claude Code, Qoder and WorkBuddy CLI, background commands can keep writing output after the main conversation falls quiet. Ember counts fresh output when it can match the task to the conversation that launched it.
 
+In Qoder, a conversation can finish its reply while its subagents are still working. Ember counts them as one conversation and keeps the Mac awake while any of those subagents is making progress.
+
 For Codex, Ember follows conversation and worker rollouts, including older conversations resumed in the desktop app. It checks for writes while the log file is still open. Terminal output held in memory is invisible until Codex writes another event. For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you control can send its own heartbeat with `ember lease`, or you can choose **Stay awake for one hour** in the menu.
 
 ### Connect task events for Codex, Qoder, or Antigravity

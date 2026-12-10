@@ -247,9 +247,9 @@ pub(super) struct Transcript {
     // renew a later turn that is waiting for input or approval.
     pending_tasks: HashMap<String, bool>,
     cli_tasks: super::cli_tasks::CliTasks,
-    qoder_parent_boundary: Option<Boundary>,
     qoder_parent_closed: bool,
     qoder_child_origin: Option<Boundary>,
+    qoder_child_progress: Option<DateTime<Utc>>,
     activity: Activity,
     inode: u64,
     size: u64,
@@ -301,13 +301,48 @@ impl Transcript {
 
     pub fn qoder_launch_at(&self, task: &str) -> Option<DateTime<Utc>> {
         let launch = self.cli_tasks.qoder_paths.get(task)?.1?;
-        let origin = self.qoder_child_origin.as_ref()?.after?;
+        let origin = self.qoder_child_started_at()?;
         (origin <= launch && Some(launch) <= self.scanned_at).then_some(origin)
     }
 
     pub fn allows_qoder_child(&self, launch: Option<DateTime<Utc>>) -> bool {
-        !self.qoder_parent_closed && self.qoder_parent_boundary.as_ref().and_then(|b| b.after)
+        !self.qoder_parent_closed && self.cli_tasks.qoder_turn_start
             .zip(launch).is_some_and(|(boundary, origin)| boundary <= origin)
+    }
+
+    pub fn has_qoder_agents(&self) -> bool {
+        !self.qoder_parent_closed && !self.cli_tasks.qoder_agents.is_empty()
+    }
+
+    pub fn owns_qoder_agent(&self, agent: &str, after_hard_stop: Option<DateTime<Utc>>) -> bool {
+        let Some(launch) = self.cli_tasks.qoder_agents.get(agent) else { return false };
+        !self.qoder_parent_closed && after_hard_stop.is_none_or(|fence| {
+            launch.parent_turn.zip(launch.time).is_some_and(|(start, launched)| {
+                start > fence && launched >= start && Some(launched) <= self.scanned_at
+            })
+        })
+    }
+
+    pub fn has_guarded_qoder_agents(&self, hard_stop: DateTime<Utc>) -> bool {
+        self.cli_tasks.qoder_agents.keys().any(|agent| !self.owns_qoder_agent(agent, Some(hard_stop)))
+    }
+
+    pub fn qoder_child_started_at(&self) -> Option<DateTime<Utc>> {
+        self.qoder_child_origin.as_ref()?.after
+    }
+
+    pub fn qoder_waits_for_agent(&self, child_origin: Option<DateTime<Utc>>, hard_stop: Option<DateTime<Utc>>) -> bool {
+        let Some(prompt) = self.cli_tasks.qoder_turn_start else { return false };
+        let Some(origin) = child_origin else { return false };
+        self.activity == Activity::Working && !self.qoder_parent_closed
+            && hard_stop.is_none_or(|stop| prompt > stop) && Some(origin) <= self.scanned_at
+            && self.cli_tasks.calls.values().any(|call| matches!(
+                call, super::cli_tasks::NativeCall::Agent(Some(started)) if prompt <= *started && *started <= origin
+            ))
+    }
+
+    pub fn qoder_child_progress(&self) -> Option<DateTime<Utc>> {
+        if self.activity == Activity::Working { self.qoder_child_progress } else { None }
     }
 
     fn antigravity_task<'a>(&self, receipt: &'a str) -> Option<&'a str> {
@@ -430,7 +465,7 @@ impl Transcript {
         }
     }
 
-    fn observe(&mut self, format: Format, line: &[u8]) -> serde_json::Result<()> {
+    fn observe(&mut self, format: Format, line: &[u8], sidechain_owner: Option<&str>) -> serde_json::Result<()> {
         match format {
             Format::WorkBuddy => {
                 let row: BuddyRow = serde_json::from_slice(line)?;
@@ -442,7 +477,7 @@ impl Transcript {
                         if self.activity == Activity::Unknown { self.activity = Activity::MetadataOnly; }
                     }
                     "message" if row.role == Some("user") && row.provider_data.as_ref().is_some_and(|p| p.background_task_notification) => {
-                        super::cli_tasks::retire_notification(row.content, &mut self.pending_tasks);
+                        self.cli_tasks.retire_notification(format, row.content, &mut self.pending_tasks);
                     }
                     "message" if row.role == Some("user") && !row.provider_data.as_ref().is_some_and(|p| p.is_meta) => {
                         self.cli_tasks.calls.clear();
@@ -459,7 +494,7 @@ impl Transcript {
                     "function_call" if self.activity != Activity::Finished => {
                         self.activity = Activity::Working;
                         if matches!(row.name, Some("Bash" | "PowerShell")) && let Some(id) = row.call_id {
-                            self.cli_tasks.calls.insert(id.to_owned(), super::cli_tasks::ShellCall::Launch);
+                            self.cli_tasks.calls.insert(id.to_owned(), super::cli_tasks::NativeCall::Shell);
                         }
                     }
                     "function_call_result" if row.status == Some("completed")
@@ -555,29 +590,60 @@ impl Transcript {
             }
             Format::Claude | Format::Qoder => {
                 let row: Record = serde_json::from_slice(line)?;
+                let notification = row.origin.as_ref().is_some_and(|o| o.kind == Some("task-notification"));
+                if format == Format::Qoder {
+                    let callback = notification || matches!(row.kind, "attachment" | "system");
+                    if row.session.is_none() || sidechain_owner.is_some_and(|owner| Some(owner) != row.session)
+                        || (row.sidechain != sidechain_owner.is_some() && !(sidechain_owner.is_some() && callback))
+                    {
+                        if self.activity == Activity::Unknown { self.activity = Activity::MetadataOnly; }
+                        return Ok(());
+                    }
+                    // Late messages cannot reopen an ended worker. Harness callbacks
+                    // can still retire its background shell, including attachments
+                    // without isSidechain in older transcripts.
+                    if sidechain_owner.is_some() && self.activity == Activity::Finished && !callback && row.kind != "result" {
+                        return Ok(());
+                    }
+                }
                 if self.id.is_none() {
                     self.id = row.session.map(str::to_owned);
                 }
                 if row.session.is_some() && row.session != self.id() { return Ok(()); }
+                let prompt = row.kind == "user" && !row.meta && row.message.is_some()
+                    && !notification
+                    && is_user_prompt(line);
+                if format == Format::Qoder && self.qoder_parent_closed && !prompt { return Ok(()); }
+                if sidechain_owner.is_some() && row.sidechain && !row.meta && self.qoder_child_origin.is_some()
+                    && !notification
+                    && super::cli_tasks::qoder_work_row(row.kind, row.message.as_ref().and_then(|m| m.content))
+                {
+                    self.qoder_child_progress = self.boundary(row.timestamp.as_ref(), None).after;
+                }
                 match row.kind {
                     "attachment" => {
                         if let Some(attachment) = row.attachment.and_then(|raw| serde_json::from_str::<QueuedNotification>(raw.get()).ok())
                             && attachment.kind == "queued_command" && (attachment.command_mode == Some("task-notification")
                                 || attachment.origin.is_some_and(|origin| origin.kind == Some("task-notification"))) {
-                            super::cli_tasks::retire_notification(attachment.prompt, &mut self.pending_tasks);
+                            self.cli_tasks.retire_notification(format, attachment.prompt, &mut self.pending_tasks);
                         }
                     }
-                    "user" if row.origin.as_ref().is_some_and(|origin| origin.kind == Some("task-notification")) => {
-                        super::cli_tasks::retire_notification(row.message.as_ref().and_then(|m| m.content), &mut self.pending_tasks);
+                    "user" if notification => {
+                        self.cli_tasks.retire_notification(format, row.message.as_ref().and_then(|m| m.content), &mut self.pending_tasks);
                     }
                     "user" if !row.meta && row.message.is_some() => {
-                        if is_user_prompt(line) {
+                        if prompt {
                             self.start = Some(self.boundary(row.timestamp.as_ref(), None));
                             if format == Format::Qoder {
-                                self.qoder_parent_boundary = Some(self.boundary(row.timestamp.as_ref(), None));
+                                self.cli_tasks.qoder_turn_start = self.boundary(row.timestamp.as_ref(), None).after;
                                 self.qoder_parent_closed = false;
-                                if row.sidechain && self.qoder_child_origin.is_none() {
-                                    self.qoder_child_origin = Some(self.boundary(row.timestamp.as_ref(), None));
+                                if row.sidechain && self.qoder_child_origin.is_none()
+                                    && row.message.as_ref().and_then(|m| m.content)
+                                        .is_some_and(|raw| raw.get() != "\"\"")
+                                {
+                                    let start = self.boundary(row.timestamp.as_ref(), None);
+                                    self.qoder_child_progress = start.after;
+                                    self.qoder_child_origin = Some(start);
                                 }
                             }
                             self.end = None;
@@ -601,13 +667,18 @@ impl Transcript {
                     "result" => {
                         self.activity = Activity::Finished;
                         self.end = Some(self.boundary(row.timestamp.as_ref(), None));
-                        if format == Format::Qoder { self.qoder_parent_closed = true; }
+                        if format == Format::Qoder {
+                            self.qoder_parent_closed = true;
+                            self.cli_tasks.clear_qoder_agents();
+                        }
                         self.pending_tasks.clear();
                     }
                     "system" if matches!(row.subtype, Some("task_notification" | "task_updated"))
-                        && matches!(row.status, Some("completed" | "failed" | "stopped" | "killed"))
+                        && (matches!(row.status, Some("completed" | "failed" | "stopped" | "killed"))
+                            || (format == Format::Qoder && row.status == Some("cancelled")))
                         && let Some(id) = row.task_id => {
                             self.pending_tasks.remove(id);
+                            if format == Format::Qoder { self.cli_tasks.retire_qoder_agent(Some(id), None); }
                     }
                     "active-leaf"
                     | "last-prompt"
@@ -622,7 +693,7 @@ impl Transcript {
                 }
                 if self.activity == Activity::Finished {
                     self.cli_tasks.calls.clear();
-                } else if row.session.is_some() && !row.meta && matches!(row.kind, "user" | "assistant") {
+                } else if row.session.is_some() && !row.meta && !notification && matches!(row.kind, "user" | "assistant") {
                     let time = row.timestamp.as_ref().and_then(|value| value.as_str())
                         .and_then(|time| time.parse::<DateTime<Utc>>().ok());
                     self.cli_tasks.observe_call(format, row.kind, row.message.and_then(|m| m.content),
@@ -644,6 +715,7 @@ impl Transcript {
         let modified = meta.modified()?;
         let size = meta.len();
         if self.inode == meta.ino() && self.size == size && self.modified == Some(modified) {
+            self.cli_tasks.resolve_stopped_tasks(path, now);
             self.scanned_at = Some(now);
             return Ok(());
         }
@@ -662,6 +734,9 @@ impl Transcript {
         if format == Format::WorkBuddy && self.id.is_none() {
             self.id = path.file_stem().and_then(|stem| stem.to_str()).map(str::to_owned);
         }
+        let sidechain_owner = (format == Format::Qoder && path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "subagents")
+            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.starts_with("agent-")))
+            .then(|| path.ancestors().nth(2)?.file_name()?.to_str()).flatten();
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file.take(size - self.offset));
         let mut line = Vec::new();
@@ -671,20 +746,20 @@ impl Transcript {
             if n == 0 {
                 break;
             }
-            if self.observe(format, &line).is_err() && !line.ends_with(b"\n") {
+            if self.observe(format, &line, sidechain_owner).is_err() && !line.ends_with(b"\n") {
                 break; // Finish the partial record on the next append.
             }
             self.offset += n as u64;
         }
         self.inode = meta.ino();
-        let sidechain_owner = (format == Format::Qoder && path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "subagents")
-            && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.starts_with("agent-")))
-            .then(|| path.ancestors().nth(2)?.file_name()?.to_str()).flatten();
         if matches!(format, Format::Claude | Format::Qoder | Format::WorkBuddy)
             && sidechain_owner.or_else(|| path.file_stem().and_then(|stem| stem.to_str())) != self.id() {
             self.pending_tasks.clear();
             self.cli_tasks.calls.clear();
             self.cli_tasks.qoder_paths.clear();
+            self.cli_tasks.clear_qoder_agents();
+        } else if format == Format::Qoder && sidechain_owner.is_none() {
+            self.cli_tasks.resolve_stopped_tasks(path, now);
         }
         self.size = size;
         self.modified = Some(modified);
@@ -809,7 +884,7 @@ impl Transcripts {
                 ancestor.id = Some(id.clone());
             }
             for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-                let _ = ancestor.observe(format, &line);
+                let _ = ancestor.observe(format, &line, None);
                 // Codex puts its identity in the first row. Antigravity can emit
                 // SDK metadata before its first message (the launch envelope).
                 if format == Format::Codex
@@ -844,5 +919,246 @@ impl Transcripts {
             }
             true
         });
+    }
+}
+
+#[cfg(test)]
+mod qoder_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn append(log: &mut Transcript, row: Value, worker: Option<&str>) {
+        log.observe(Format::Qoder, row.to_string().as_bytes(), worker).unwrap();
+    }
+
+    fn call(name: &str, id: &str) -> Value {
+        json!({"type":"assistant","sessionId":"chat","message":{"content":[{"type":"tool_use","id":id,"name":name}]}})
+    }
+
+    fn receipt(id: &str, result: Value) -> Value {
+        json!({"type":"user","sessionId":"chat","message":{"content":[{"type":"tool_result","tool_use_id":id}]},
+               "toolUseResult":result})
+    }
+
+    fn launch(agent: &str) -> Value {
+        json!({"isAsync":true,"status":"async_launched","agentId":agent})
+    }
+
+    fn notify(log: &mut Transcript, text: &str) {
+        let row = json!({"type":"user","isMeta":true,"sessionId":"chat","origin":{"kind":"task-notification"},
+            "message":{"role":"user","content":text}});
+        log.observe(Format::Qoder, row.to_string().as_bytes(), None).unwrap();
+    }
+
+    #[test]
+    fn qoder_notification_ignores_quoted_result() {
+        let mut log = Transcript::default();
+        log.pending_tasks.insert("b12345678".into(), true);
+        notify(&mut log, "<task-notification><result>quoted <task-id>b12345678</task-id><status>completed</status></result></task-notification>");
+        assert!(log.owns_output("b12345678"), "quoted tool output cannot complete a task");
+    }
+
+    #[test]
+    fn prefixed_qoder_notification_retires_shell() {
+        let mut log = Transcript::default();
+        log.pending_tasks.insert("b12345678".into(), true);
+        notify(&mut log, "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\n\n<task-notification>\n<task-id>b12345678</task-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>");
+        assert!(!log.owns_output("b12345678"), "Qoder's native notification retires the shell");
+    }
+
+    #[test]
+    fn qoder_result_closes_parent_until_an_actual_new_prompt() {
+        let mut log = Transcript::default();
+        for row in [
+            json!({"type":"result","sessionId":"chat"}),
+            json!({"type":"user","sessionId":"chat","message":{"content":[{"type":"tool_result","tool_use_id":"late"}]}}),
+        ] {
+            log.observe(Format::Qoder, row.to_string().as_bytes(), None).unwrap();
+        }
+        assert!(!log.active());
+    }
+
+    #[test]
+    fn qoder_agent_ownership_requires_correlated_native_success() {
+        let mut log = Transcript::default();
+        append(&mut log, receipt("missing", launch("a0")), None);
+        append(&mut log, call("Read", "read"), None);
+        append(&mut log, receipt("read", launch("a1")), None);
+        for (result, failed) in [
+            (launch("a2"), true), (launch("../a3"), false),
+            (json!({"isAsync":false,"status":"async_launched","agentId":"a4"}), false),
+            (json!({"isAsync":true,"status":"completed","agentId":"a5"}), false),
+        ] {
+            append(&mut log, call("Agent", "call"), None);
+            let mut row = receipt("call", result);
+            row["message"]["content"][0]["is_error"] = json!(failed);
+            append(&mut log, row, None);
+        }
+        append(&mut log, call("Agent", ""), None);
+        append(&mut log, receipt("", launch("emptyCall")), None);
+        assert!(!log.has_qoder_agents(), "an empty call id cannot correlate a launch");
+
+        append(&mut log, call("Agent", "call"), None);
+        let mut other = receipt("call", launch("other"));
+        other["sessionId"] = json!("another-session");
+        append(&mut log, other, None);
+        append(&mut log, receipt("call", launch("worker")), None);
+        assert!(log.owns_qoder_agent("worker", None));
+        assert!(!log.owns_qoder_agent("other", None));
+        append(&mut log, json!({"type":"assistant","sessionId":"chat","message":{"stop_reason":"end_turn"}}), None);
+        assert!(!log.active());
+        assert!(!log.has_current_tasks(), "an agent receipt cannot stand in for shell progress");
+    }
+
+    #[test]
+    fn scoped_qoder_notification_retires_only_the_named_agent() {
+        let mut log = Transcript::default();
+        for id in ["first", "second"] {
+            append(&mut log, call("Agent", id), None);
+            append(&mut log, receipt(id, launch(id)), None);
+        }
+        let envelope = "<task-notification><task-id>a345496839cbb8529</task-id><agent-id>first</agent-id><status>completed</status><summary><agent-id>second</agent-id></summary></task-notification>";
+        notify(&mut log, &format!("Quoted: {envelope}"));
+        let attachment = |prompt: &str, mode: &str| json!({"type":"attachment","sessionId":"chat",
+            "attachment":{"type":"queued_command","commandMode":mode,"prompt":prompt}});
+        append(&mut log, attachment(envelope, "prompt"), None);
+        assert!(log.owns_qoder_agent("first", None));
+        let mut unscoped = attachment(envelope, "task-notification");
+        unscoped.as_object_mut().unwrap().remove("sessionId");
+        append(&mut log, unscoped, None);
+        assert!(log.owns_qoder_agent("first", None), "an unscoped callback cannot retire a scoped launch");
+        append(&mut log, attachment(envelope, "task-notification"), None);
+        assert!(!log.owns_qoder_agent("first", None));
+        assert!(log.owns_qoder_agent("second", None));
+        append(&mut log, json!({"type":"user","sessionId":"chat","message":{"content":"next turn"}}), None);
+        assert!(log.owns_qoder_agent("second", None), "a real prompt does not stop a running async worker");
+    }
+
+    #[test]
+    fn a_later_notification_payload_block_cannot_retire_a_sibling() {
+        let mut log = Transcript::default();
+        for id in ["first", "second"] {
+            append(&mut log, call("Agent", id), None);
+            append(&mut log, receipt(id, launch(id)), None);
+        }
+        let envelope = |id| json!({"type":"text","text":format!(
+            "<task-notification><agent-id>{id}</agent-id><status>completed</status><summary>Done</summary></task-notification>")});
+        append(&mut log, json!({"type":"user","sessionId":"chat","isMeta":true,
+            "origin":{"kind":"task-notification"},"message":{"content":[envelope("first"),envelope("second"),{"type":"image","source":{"data":"ignored"}}]}}), None);
+        assert!(!log.owns_qoder_agent("first", None));
+        assert!(log.owns_qoder_agent("second", None));
+    }
+
+    #[test]
+    fn task_only_completion_retires_the_agent_with_the_matching_launch_receipt() {
+        let mut log = Transcript::default();
+        let task = "a345496839cbb8529";
+        let mut first = launch("first");
+        first["taskId"] = json!(task);
+        for (id, result) in [("first", first), ("second", launch("second"))] {
+            append(&mut log, call("Agent", id), None);
+            append(&mut log, receipt(id, result), None);
+        }
+        notify(&mut log, &format!("<task-notification><task-id>{task}</task-id><status>cancelled</status></task-notification>"));
+        assert!(!log.owns_qoder_agent("first", None));
+        assert!(log.owns_qoder_agent("second", None));
+    }
+
+    #[test]
+    fn misplaced_sidechain_rows_cannot_open_a_primary_log() {
+        let mut log = Transcript::default();
+        append(&mut log, json!({"type":"user","sessionId":"chat","isSidechain":true,
+            "message":{"content":"worker"}}), None);
+        assert!(!log.active());
+    }
+
+    #[test]
+    fn unchanged_parent_retires_successful_stop_when_native_sidecar_arrives() {
+        use std::fs;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let project = root.join(".qoder/projects/project");
+        let workers = project.join("chat/subagents");
+        fs::create_dir_all(&workers).unwrap();
+        let parent = project.join("chat.jsonl");
+        let task = "a1234567890abcdef";
+        let rows = [call("Agent", "worker"), receipt("worker", launch("worker")),
+            call("TaskStop", "stop"), receipt("stop", json!({"task_id":task}))];
+        fs::write(&parent, rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+        let meta = fs::metadata(&parent).unwrap();
+        let mut log = Transcript::default();
+        let now = Utc::now();
+        log.refresh(Format::Qoder, &parent, &meta, now).unwrap();
+        assert!(log.owns_qoder_agent("worker", None));
+        let sidecar = workers.join(format!("task-{task}.json"));
+        fs::write(&sidecar, json!({"taskId":task,"sessionId":"chat","agentId":"worker"}).to_string()).unwrap();
+        log.refresh(Format::Qoder, &parent, &meta, now + chrono::Duration::seconds(2)).unwrap();
+        assert!(!log.owns_qoder_agent("worker", None));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hard_stop_uses_each_async_agents_own_launch_turn() {
+        let mut log = Transcript::default();
+        let old = "2026-12-10T06:41:00Z";
+        let new = "2026-12-10T06:51:00Z";
+        log.scanned_at = Some(new.parse().unwrap());
+        for (time, id) in [(old, "old"), (new, "new")] {
+            append(&mut log, json!({"type":"user","sessionId":"chat","timestamp":time,"message":{"content":id}}), None);
+            let mut request = call("Agent", id);
+            request["timestamp"] = json!(time);
+            append(&mut log, request, None);
+            let mut result = receipt(id, launch(id));
+            result["timestamp"] = json!(time);
+            append(&mut log, result, None);
+        }
+        assert!(log.owns_qoder_agent("old", None));
+        let fence = Some("2026-12-10T06:49:00Z".parse().unwrap());
+        assert!(!log.owns_qoder_agent("old", fence));
+        assert!(log.owns_qoder_agent("new", fence));
+    }
+
+    #[test]
+    fn only_the_first_real_child_prompt_counts_as_startup_progress() {
+        let mut log = Transcript::default();
+        for (extra, content) in [(json!(true), Some(json!("callback"))), (json!(false), None),
+            (json!(false), Some(json!("")))] {
+            let mut row = json!({"type":"user","sessionId":"chat","isSidechain":true,"isMeta":extra,
+                "message":{},"timestamp":"2026-12-10T06:41:59Z"});
+            if let Some(value) = content { row["message"]["content"] = value; }
+            append(&mut log, row, Some("chat"));
+        }
+        assert!(log.qoder_child_progress().is_none());
+        let start = "2026-12-10T06:42:00Z";
+        let mut row = json!({"type":"user","sessionId":"chat","isSidechain":true,
+            "message":{"content":"review"},"timestamp":start});
+        append(&mut log, row.clone(), Some("chat"));
+        assert_eq!(log.qoder_child_progress(), Some(start.parse().unwrap()));
+        row["timestamp"] = json!("2026-12-10T06:56:00Z");
+        append(&mut log, row, Some("chat"));
+        assert_eq!(log.qoder_child_progress(), Some(start.parse().unwrap()));
+    }
+
+    #[test]
+    fn qoder_child_progress_ignores_metadata_and_stays_closed_after_end() {
+        let mut log = Transcript::default();
+        let time = "2026-12-10T06:42:00Z";
+        let mut work = call("Read", "child");
+        work["isSidechain"] = json!(true);
+        work["timestamp"] = json!(time);
+        append(&mut log, work.clone(), Some("chat"));
+        assert!(log.qoder_child_progress().is_none(), "worker needs its own initial prompt");
+        append(&mut log, json!({"type":"user","sessionId":"chat","isSidechain":true,
+            "message":{"content":"begin review"}}), Some("chat"));
+        append(&mut log, work, Some("chat"));
+        let at: DateTime<Utc> = time.parse().unwrap();
+        assert_eq!(log.qoder_child_progress(), Some(at));
+        append(&mut log, json!({"type":"active-leaf","sessionId":"chat","isSidechain":true,
+            "timestamp":"2026-12-10T06:55:00Z"}), Some("chat"));
+        assert_eq!(log.qoder_child_progress(), Some(at));
+        append(&mut log, json!({"type":"assistant","sessionId":"chat","isSidechain":true,
+            "message":{"stop_reason":"end_turn"}}), Some("chat"));
+        append(&mut log, json!({"type":"user","sessionId":"chat","isSidechain":true,
+            "timestamp":"2026-12-10T06:56:00Z","message":{"content":[{"type":"tool_result","tool_use_id":"child"}]}}), Some("chat"));
+        assert!(log.qoder_child_progress().is_none());
     }
 }

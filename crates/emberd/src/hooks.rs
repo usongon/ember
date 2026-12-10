@@ -24,16 +24,34 @@ pub struct HookState {
     pub active: bool,
     pub observed_at: DateTime<Utc>,
     pub turn_id: Option<String>,
+    /// Qoder's ordinary Stop ends the parent turn while dispatched agents can continue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub qoder_turn_stop: bool,
+    /// A callback may start a new turn. Agents launched before this hard stop stay stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qoder_hard_stop_at: Option<DateTime<Utc>>,
+}
+
+impl HookState {
+    pub(crate) fn last_qoder_hard_stop(&self) -> Option<DateTime<Utc>> {
+        // Pre-upgrade inactive observations don't distinguish ordinary and hard stops.
+        (self.tool == "qoder" && !self.active && !self.qoder_turn_stop)
+            .then_some(self.observed_at)
+            .or(self.qoder_hard_stop_at)
+    }
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     #[serde(flatten)]
     state: HookState,
-    // A late heartbeat from the outgoing Codex turn can acquire the lock
-    // before an already-started hook for the incoming turn.
+    // Hooks timestamp their invocation before taking the lock. Keep the turn's
+    // start so an overlapping event can be reconciled with the right turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_started_at: Option<DateTime<Utc>>,
+    // An ordinary Stop can arrive before the Start that distinguishes it from a hard end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qoder_turn_stopped_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +73,7 @@ enum Event {
     Start,
     Progress,
     BackgroundWork,
+    QoderTurnStop,
     EndTurn,
     EndSession,
 }
@@ -73,10 +92,11 @@ fn classify(tool: &str, input: &Input) -> Option<Event> {
             Some(Event::Progress)
         }
         ("antigravity", "Stop") if input.fully_idle == Some(false) => Some(Event::BackgroundWork),
+        ("qoder", "Stop") => Some(Event::QoderTurnStop),
         // Older Antigravity versions omit fullyIdle on Stop.
         ("antigravity", "Stop")
         | ("codex", "Stop" | "Interrupt")
-        | ("qoder", "Stop" | "StopFailure") => Some(Event::EndTurn),
+        | ("qoder", "StopFailure") => Some(Event::EndTurn),
         ("qoder", "PostToolUseFailure") if input.is_interrupt == Some(true) => Some(Event::EndTurn),
         ("qoder", "PostToolUseFailure") => Some(Event::Progress),
         ("codex" | "qoder", "SessionEnd") => Some(Event::EndSession),
@@ -163,35 +183,85 @@ fn read_state(path: &Path) -> Option<Record> {
     serde_json::from_reader(file.take(4096)).ok()
 }
 
-fn apply(runtime: &Path, event: Event, mut state: HookState) -> io::Result<bool> {
+// Qoder callbacks for one session carry no turn ID and can finish reading
+// stdin in a different order. Merge each boundary by its observation time.
+// A tool heartbeat alone never reopens a completed turn.
+fn merge_qoder(next: &mut Record, prior: &Record, event: Event) {
+    let previous = &prior.state;
+    let state = &mut next.state;
+    let start = prior.turn_started_at.max(next.turn_started_at);
+    let stop = prior.qoder_turn_stopped_at.max(previous.qoder_turn_stop.then_some(previous.observed_at))
+        .max(next.qoder_turn_stopped_at);
+    let hard = previous.last_qoder_hard_stop().max(state.qoder_hard_stop_at);
+    next.turn_started_at = start;
+    next.qoder_turn_stopped_at = stop;
+    state.qoder_hard_stop_at = hard;
+    if let Some(at) = hard.filter(|time| Some(*time) >= start) {
+        state.active = false;
+        state.qoder_turn_stop = false;
+        state.observed_at = at;
+        // A build 10 Stop has no saved kind. Preserve its public form until a
+        // new turn starts, then carry the conservative boundary forward.
+        if previous.observed_at == at && !previous.active && !previous.qoder_turn_stop
+            && previous.qoder_hard_stop_at.is_none() {
+            state.qoder_hard_stop_at = None;
+        }
+    } else if let Some(at) = stop.filter(|time| Some(*time) >= start) {
+        state.active = false;
+        state.qoder_turn_stop = true;
+        state.observed_at = at;
+    } else {
+        state.active = true;
+        state.qoder_turn_stop = false;
+        // If this was a delayed end, the later prompt (or its heartbeat)
+        // remains the most recent active observation.
+        state.observed_at = start.into_iter()
+            .chain(previous.active.then_some(previous.observed_at))
+            .chain((event == Event::Progress).then_some(state.observed_at))
+            .max().unwrap_or(previous.observed_at);
+    }
+}
+
+fn apply(runtime: &Path, event: Event, state: HookState) -> io::Result<bool> {
     let dir = tool_dir(runtime, &state.tool, true)?;
     let _lock = lock(&dir)?;
     let path = dir.join(filename(&state.session_id));
-    let mut turn_started_at = state.turn_id.as_ref().map(|_| state.observed_at);
+    let mut next = Record {
+        turn_started_at: (state.turn_id.is_some() || (state.tool == "qoder" && event == Event::Start))
+            .then_some(state.observed_at),
+        qoder_turn_stopped_at: (event == Event::QoderTurnStop).then_some(state.observed_at),
+        state,
+    };
     if let Some(record) = read_state(&path) {
-        let prior = record.state;
-        let different_turn =
-            matches!((&prior.turn_id, &state.turn_id), (Some(old), Some(new)) if old != new);
-        let earliest = if different_turn && event == Event::Start {
-            record.turn_started_at.unwrap_or(prior.observed_at)
+        if next.state.tool == "qoder" {
+            merge_qoder(&mut next, &record, event);
+            if next == record { return Ok(false); }
         } else {
-            prior.observed_at
-        };
-        if earliest > state.observed_at {
-            return Ok(false);
-        }
-        if different_turn && !matches!(event, Event::Start | Event::EndSession) {
-            return Ok(false);
-        }
-        // A late tool result cannot reopen a turn that ended explicitly.
-        if !prior.active && event == Event::Progress {
-            return Ok(false);
-        }
-        if state.turn_id.is_none() && event != Event::Start {
-            state.turn_id = prior.turn_id;
-        }
-        if !different_turn && state.turn_id.is_some() {
-            turn_started_at = record.turn_started_at.or(turn_started_at);
+            let state = &mut next.state;
+            let prior = &record.state;
+            let different_turn =
+                matches!((&prior.turn_id, &state.turn_id), (Some(old), Some(new)) if old != new);
+            let earliest = if different_turn && event == Event::Start {
+                record.turn_started_at.unwrap_or(prior.observed_at)
+            } else {
+                prior.observed_at
+            };
+            if earliest > state.observed_at {
+                return Ok(false);
+            }
+            if different_turn && !matches!(event, Event::Start | Event::EndSession) {
+                return Ok(false);
+            }
+            // A late tool result cannot reopen a turn that ended explicitly.
+            if !prior.active && event == Event::Progress {
+                return Ok(false);
+            }
+            if state.turn_id.is_none() && event != Event::Start {
+                state.turn_id.clone_from(&prior.turn_id);
+            }
+            if !different_turn && state.turn_id.is_some() {
+                next.turn_started_at = record.turn_started_at.or(next.turn_started_at);
+            }
         }
     }
     // Writers sharing this per-tool temporary name hold the directory lock.
@@ -206,10 +276,7 @@ fn apply(runtime: &Path, event: Event, mut state: HookState) -> io::Result<bool>
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(&serde_json::to_vec(&Record {
-        state,
-        turn_started_at,
-    })?)?;
+    file.write_all(&serde_json::to_vec(&next)?)?;
     fs::rename(tmp, path)?;
     Ok(true)
 }
@@ -274,8 +341,14 @@ fn read_records(
             }
             // Only the activity evaluator prunes expired records. Status and doctor are read-only.
             let Some(retain_stop) = retain_stop.as_mut() else { continue };
-            if matches!(tool, "antigravity" | "qoder") && !state.active && state.observed_at <= now && retain_stop(state) {
-                states.push(record.state);
+            let mut guard = state.clone();
+            if tool == "qoder" && guard.active && let Some(at) = guard.qoder_hard_stop_at {
+                // Only the earlier hard stop survives expiry of a callback or heartbeat.
+                guard.active = false;
+                guard.observed_at = at;
+            }
+            if matches!(tool, "antigravity" | "qoder") && !guard.active && guard.observed_at <= now && retain_stop(&guard) {
+                states.push(guard);
                 continue;
             }
             if let Ok(_lock) = lock(&dir) {
@@ -348,9 +421,11 @@ fn consume(
     let state = HookState {
         tool: tool.to_owned(),
         session_id: id,
-        active: !matches!(event, Event::EndTurn | Event::EndSession),
+        active: !matches!(event, Event::QoderTurnStop | Event::EndTurn | Event::EndSession),
         observed_at: now,
         turn_id,
+        qoder_turn_stop: event == Event::QoderTurnStop,
+        qoder_hard_stop_at: (tool == "qoder" && matches!(event, Event::EndTurn | Event::EndSession)).then_some(now),
     };
     (
         output,
@@ -407,6 +482,87 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     #[test]
+    fn overlapping_qoder_starts_stops_and_hard_ends_agree_in_every_delivery_order() {
+        let events = [("UserPromptSubmit", 0), ("SessionEnd", 3), ("UserPromptSubmit", 5), ("Stop", 7)];
+        let base = Utc::now();
+        for a in 0..4 {
+            for b in (0..4).filter(|n| *n != a) {
+                for c in (0..4).filter(|n| *n != a && *n != b) {
+                    let d = 6 - (a + b + c);
+                    let order = [a,b,c,d];
+                    let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+                    for index in order {
+                        let (event, sec) = events[index];
+                        let bytes = serde_json::json!({"hook_event_name":event,"session_id":"q"}).to_string();
+                        consume("qoder", Some(&runtime), bytes.as_bytes(), base + chrono::Duration::seconds(sec));
+                    }
+                    let state = &read_valid(&runtime, base + chrono::Duration::seconds(10), 900)[0];
+                    assert!(!state.active && state.qoder_turn_stop, "{order:?}: {state:?}");
+                    assert_eq!(state.observed_at, base + chrono::Duration::seconds(7));
+                    assert_eq!(state.qoder_hard_stop_at, Some(base + chrono::Duration::seconds(3)));
+                    fs::remove_dir_all(runtime).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qoder_prompt_delayed_behind_a_newer_observation_protects_its_turn() {
+        for latest in ["PostToolUse", "Stop"] {
+            let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let base = Utc::now();
+            let observe = |name: &str, seconds| {
+                let bytes = serde_json::json!({"hook_event_name":name,"session_id":"q"}).to_string();
+                consume("qoder", Some(&runtime), bytes.as_bytes(), base + chrono::Duration::seconds(seconds));
+            };
+            observe("UserPromptSubmit", 0);
+            observe(latest, 9);
+            observe("UserPromptSubmit", 7);
+            observe("Stop", 5);
+            observe("SessionEnd", 6);
+            let at = |s| base + chrono::Duration::seconds(s);
+            let state = &read_valid(&runtime, at(10), 900)[0];
+            assert_eq!(state.active, latest == "PostToolUse");
+            assert_eq!(state.qoder_turn_stop, latest == "Stop");
+            assert_eq!(state.observed_at, at(9));
+            assert_eq!(state.qoder_hard_stop_at, Some(at(6)));
+            fs::remove_dir_all(runtime).unwrap();
+        }
+    }
+
+    #[test]
+    fn qoder_stops_that_finish_reading_late_still_close_their_own_turn() {
+        let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let base = Utc::now();
+        let observe = |name: &str, seconds| {
+            let bytes = serde_json::json!({"hook_event_name":name,"session_id":"q"}).to_string();
+            consume("qoder", Some(&runtime), bytes.as_bytes(), base + chrono::Duration::seconds(seconds)).1
+        };
+        assert!(observe("UserPromptSubmit", 0));
+        assert!(observe("Stop", 2));
+        assert!(observe("StopFailure", 1));
+        let read = || serde_json::to_value(&read_valid(&runtime, base + chrono::Duration::seconds(10), 900)[0]).unwrap();
+        assert_eq!(read()["active"], false);
+        assert!(read().get("qoder_turn_stop").is_none());
+        assert!(!observe("PostToolUse", 3));
+
+        // A hard stop from before a new turn fences old launches, but the newer
+        // prompt and its Stop must still be represented by the current record.
+        assert!(observe("UserPromptSubmit", 5));
+        assert!(observe("Stop", 6));
+        assert!(observe("SessionEnd", 4));
+        assert_eq!(read()["qoder_turn_stop"], true);
+        assert_eq!(read()["qoder_hard_stop_at"], serde_json::json!(base + chrono::Duration::seconds(4)));
+        // The trailing progress callback may write first as well.
+        assert!(observe("UserPromptSubmit", 7));
+        assert!(observe("PostToolUse", 9));
+        assert!(observe("Stop", 8));
+        assert_eq!(read()["qoder_turn_stop"], true);
+        assert_eq!(read()["active"], false);
+        fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
     fn expired_stop_guards_its_background_turn_across_diagnostic_reads_and_restarts() {
         use crate::config::FileRule;
         use crate::evidence::file::FileSource;
@@ -415,7 +571,7 @@ mod tests {
         let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let now = Utc::now();
         let cutoff = now - chrono::Duration::minutes(5);
-        let stop = HookState {tool: "antigravity".into(), session_id: "chat".into(),
+        let stop = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, tool: "antigravity".into(), session_id: "chat".into(),
             active: false, observed_at: now - chrono::Duration::minutes(17), turn_id: None};
         apply(&runtime, Event::EndTurn, stop.clone()).unwrap();
         assert!(read_valid(&runtime, now, 900).is_empty());
@@ -463,6 +619,8 @@ mod tests {
         let runtime = std::env::temp_dir().join(format!("ember-overlap-{}", uuid::Uuid::new_v4()));
         let now = Utc::now();
         let state = |turn: &str, secs: i64, active| HookState {
+            qoder_turn_stop: false,
+            qoder_hard_stop_at: None,
             tool: "codex".into(),
             session_id: "one".into(),
             turn_id: Some(turn.into()),
