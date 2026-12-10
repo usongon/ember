@@ -243,6 +243,8 @@ fn main() {
     let mut bat_warning = None;
     let mut assertion_error = None;
     let mut codex_warning = emberd::integrations::CodexWarning::default();
+    let mut cleanup_worker: Option<std::thread::JoinHandle<()>> = None;
+    let mut next_cleanup = Instant::now();
     let mut next_assertion_attempt = Instant::now();
     let mut next_tick = Some(Instant::now());
     let mut next_battery = Instant::now();
@@ -330,6 +332,15 @@ fn main() {
             }
         }
         if tick_due || kick || file_event {
+            if !cfg.disabled_presets.is_empty() && now >= next_cleanup
+                && cleanup_worker.as_ref().is_none_or(|worker| worker.is_finished())
+            {
+                let runtime = dir.clone();
+                let settings = cfg.clone();
+                cleanup_worker = std::thread::Builder::new().name("ember-hook-cleanup".into())
+                    .spawn(move || emberd::hooks::prune_disabled(&runtime, &settings, utc)).ok();
+                next_cleanup = now + Duration::from_secs(900);
+            }
             let new_sig = rules_sig(&cfg);
             if new_sig != sig {
                 sources = build_sources(&cfg, &leases_dir, files_changed.clone());
@@ -470,6 +481,7 @@ fn main() {
                     let (config, leases) = (cfg_path.clone(), leases_dir.clone());
                     std::thread::spawn(move || {
                         let diagnostics = Diagnostics {
+                            codex_hooks_path: emberd::integrations::codex_hooks_path(),
                             helper: snap.helper, desired_disablesleep: snap.desired_disablesleep,
                             assertions: assertions_list(), config_valid: config::load(&config).is_ok(),
                             warnings: snap.warnings, leases: lease_io::read_all(&leases),

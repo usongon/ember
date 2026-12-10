@@ -2,7 +2,8 @@
 use crate::config::FileRule;
 use crate::evidence::{EvidenceSource, SourceReport};
 use crate::hooks::HookState;
-use super::history::{FileIndex, FileView, History, Rule, WorkingFiles};
+use super::qoder_tree::{QoderTrees, qoder_agent_progress, qoder_pending_stop, qoder_worker_path};
+use super::history::{FileIndex, History, Rule, WorkingFiles};
 use super::transcript::{Format, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
@@ -116,6 +117,7 @@ pub struct FileSource {
     cached_agents: Vec<(String, usize)>,
     previous_sessions: BTreeSet<(String, String)>,
     working_files: WorkingFiles,
+    shell_recovery: BTreeMap<usize, super::qoder_shell::ColdRecovery>,
     unpublished_files: BTreeSet<(usize, PathBuf)>,
     // Keep a superseded observation retired even after its transcript ages out.
     superseded: BTreeMap<(String, String), DateTime<Utc>>,
@@ -139,7 +141,7 @@ impl FileSource {
     }
 
     fn with_history(history: History) -> Self {
-        Self { history, evaluated_revision: None, unreadable_revision: None, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), working_files: WorkingFiles::new(), unpublished_files: BTreeSet::new(), superseded: BTreeMap::new(), cutoff_excluded: false, had_events: false, last_count_at: None }
+        Self { history, evaluated_revision: None, unreadable_revision: None, transcripts: Transcripts::default(), cached_agents: vec![], previous_sessions: BTreeSet::new(), working_files: WorkingFiles::new(), shell_recovery: BTreeMap::new(), unpublished_files: BTreeSet::new(), superseded: BTreeMap::new(), cutoff_excluded: false, had_events: false, last_count_at: None }
     }
 
     pub fn cutoff_excluded_active(&self) -> bool { self.cutoff_excluded }
@@ -147,36 +149,12 @@ impl FileSource {
     /// Keep an expired Stop only while the configured transcript can still
     /// attribute output to that stopped turn. Lookup is by session identity.
     pub fn pending_background_stop(&mut self, now: DateTime<Utc>, stop: &HookState) -> bool {
-        let format = match stop.tool.as_str() {
-            "antigravity" => Format::Antigravity,
-            "qoder" => Format::Qoder,
-            _ => return false,
-        };
-        if stop.active { return false; }
+        self.transcripts.track_qoder_failure(stop);
         let index = self.history.read();
-        let mut configured = false;
-        for (primary, rule) in self.history.rules.iter().enumerate() {
-            if rule.format != Some(format)
-                || !(rule.lookup_sessions || super::background::is_antigravity_primary(rule)) { continue; }
-            configured = true;
-            if let Some(files) = index.get(primary) {
-                if !files.complete { return true; }
-                if format == Format::Qoder {
-                    if qoder_pending_stop(&mut self.transcripts, rule, files, stop, now).unwrap_or(true) { return true; }
-                } else {
-                    let path = rule.base.join(&stop.session_id).join(".system_generated/logs/transcript.jsonl");
-                    if let Some(meta) = files.metadata(&path) {
-                        let Some(log) = self.transcripts.inspect(format, &path, meta, now) else { return true };
-                        if log.id() == Some(stop.session_id.as_str()) && log.has_current_tasks() && !log.supersedes(stop) {
-                            return true;
-                        }
-                    }
-                }
-            } else {
-                return true; // Initial baseline is still being built.
-            }
-        }
-        configured && self.history.revision().is_none()
+        self.history.rules.iter().zip(index.iter()).any(|(rule, files)| {
+            stop_rule_applies(rule, stop) && (self.history.revision().is_none()
+                || rule_needs_stop(&mut self.transcripts, rule, files, stop, now))
+        })
     }
 
     pub fn reset_sleep_check(&mut self) { self.history.reset_sleep_check(); }
@@ -221,92 +199,41 @@ fn agent_label(path: &str) -> &'static str {
     else { "transcript" }
 }
 
-// An expired stop can be deleted as soon as this check returns false. Read
-// current metadata for this session's indexed paths before making that decision.
-fn qoder_pending_stop(
-    transcripts: &mut Transcripts, rule: &Rule, files: &FileIndex, stop: &HookState, now: DateTime<Utc>,
-) -> Result<bool, ()> {
-    let Some(base) = rule.qoder_projects() else { return Ok(false) };
-    let mut parents = BTreeSet::new();
-    let mut workers = Vec::new();
-    for path in files.session_files(&stop.session_id).filter(|p| p.extension().is_some_and(|ext| ext == "jsonl")) {
-        if let Some(parent) = super::qoder_receipts::sidechain_parent(base, path) {
-            if rule.matches(&parent) {
-                parents.insert(parent.clone());
-                workers.push((path, parent));
-            }
-        } else if path.file_stem() == Some(stop.session_id.as_ref()) {
-            parents.insert(path.clone());
-        }
+fn stop_rule_applies(rule: &Rule, stop: &HookState) -> bool {
+    !stop.active && match stop.tool.as_str() {
+        "qoder" => rule.lookup_sessions,
+        "antigravity" => super::background::is_antigravity_primary(rule),
+        _ => false,
     }
-    for parent in parents {
-        let Some(log) = current_qoder_log(transcripts, base, &parent, now)? else { continue };
-        if log.id() != Some(stop.session_id.as_str()) { continue; }
-        if stop.last_qoder_hard_stop().is_some_and(|t| log.has_guarded_qoder_agents(t)) { return Ok(true); }
-        if !log.supersedes(stop) && (log.has_current_tasks() || log.has_qoder_agents()
-            || log.qoder_waits_for_agent(Some(now), None)) { return Ok(true); }
-    }
-    for (path, parent) in workers {
-        let Some(log) = current_qoder_log(transcripts, base, path, now)? else { continue };
-        if log.id() != Some(stop.session_id.as_str()) || !log.has_current_tasks() { continue; }
-        let launches: Vec<_> = log.qoder_outputs().map(|(_, task)| log.qoder_launch_at(task)).collect();
-        let Some(main) = current_qoder_log(transcripts, base, &parent, now)? else { continue };
-        if main.id() == Some(stop.session_id.as_str()) && !main.supersedes(stop)
-            && launches.into_iter().any(|launch| main.allows_qoder_child(launch)) { return Ok(true); }
-    }
-    Ok(false)
 }
 
-fn current_qoder_log<'a>(transcripts: &'a mut Transcripts, base: &Path, path: &Path, now: DateTime<Utc>)
-    -> Result<Option<&'a super::transcript::Transcript>, ()>
+fn rule_needs_stop(transcripts: &mut Transcripts, rule: &Rule, files: &FileIndex,
+                   stop: &HookState, now: DateTime<Utc>) -> bool {
+    if !files.complete { return true; }
+    if rule.lookup_sessions {
+        return qoder_pending_stop(transcripts, rule, files, stop, now).unwrap_or(true);
+    }
+    let path = rule.base.join(&stop.session_id).join(".system_generated/logs/transcript.jsonl");
+    files.metadata(&path).is_some_and(|meta| {
+        transcripts.inspect(Format::Antigravity, &path, meta, now).is_none_or(|log| {
+            log.id() == Some(stop.session_id.as_str()) && log.has_current_tasks() && !log.supersedes(stop)
+        })
+    })
+}
+
+/// During housekeeping, scan each disabled preset's primary paths at most once.
+/// Its records never enter the activity evaluator.
+pub(crate) fn disabled_stop_lookup(rules: &[FileRule], first: &HookState, now: DateTime<Utc>)
+    -> impl FnMut(&HookState) -> bool + use<>
 {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    if !super::qoder_receipts::owned_primary(base, path, &meta).map_err(|_| ())? { return Ok(None); }
-    transcripts.inspect(Format::Qoder, path, &meta, now).map(Some).ok_or(())
-}
-
-// A project named "subagents" may itself contain a primary transcript.
-fn qoder_worker_path(projects: &Path, path: &Path) -> bool {
-    path.parent().and_then(|p| p.strip_prefix(projects).ok())
-        .is_some_and(|rel| rel.components().skip(1).any(|c| c.as_os_str() == "subagents"))
-}
-
-fn owned_qoder_log<'a>(
-    transcripts: &'a mut Transcripts, base: &Path, files: &FileView<'_>, path: &Path,
-    now: DateTime<Utc>, recent: &mut HashSet<PathBuf>,
-) -> Result<Option<&'a super::transcript::Transcript>, ()> {
-    let Some(meta) = files.metadata(path) else { return Ok(None) };
-    if !super::qoder_receipts::owned_primary(base, path, meta).map_err(|_| ())? { return Ok(None); }
-    recent.insert(path.to_owned());
-    transcripts.inspect(Format::Qoder, path, meta, now).map(Some).ok_or(())
-}
-
-// A paused foreground requires an exact async receipt. While the foreground
-// is still waiting for an Agent call, its worker can also supply progress.
-fn qoder_agent_progress(
-    transcripts: &mut Transcripts, base: &Path, files: &FileView<'_>, child: &Path,
-    events: &BTreeMap<(&str, &str), &HookState>, now: DateTime<Utc>, recent: &mut HashSet<PathBuf>,
-) -> Result<Option<(String, DateTime<Utc>)>, ()> {
-    if child.extension().is_none_or(|ext| ext != "jsonl") { return Ok(None); }
-    let Some(parent) = super::qoder_receipts::sidechain_parent(base, child) else { return Ok(None) };
-    let Some(session) = parent.file_stem().and_then(|s| s.to_str()) else { return Ok(None) };
-    let Some(agent) = child.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("agent-"))
-        .filter(|id| super::qoder_receipts::valid_agent_id(id)) else { return Ok(None) };
-    let Some(worker) = owned_qoder_log(transcripts, base, files, child, now, recent)? else { return Ok(None) };
-    if worker.id() != Some(session) { return Ok(None); }
-    let Some(progress) = worker.qoder_child_progress() else { return Ok(None) };
-    let started = worker.qoder_child_started_at();
-    let Some(main) = owned_qoder_log(transcripts, base, files, &parent, now, recent)? else { return Ok(None) };
-    if main.id() != Some(session) { return Ok(None); }
-    let event = events.get(&("Qoder", session)).copied();
-    let fence = event.and_then(HookState::last_qoder_hard_stop);
-    let pending = main.owns_qoder_agent(agent, fence)
-        || (event.is_none_or(|hook| hook.active || main.supersedes(hook)) && main.qoder_waits_for_agent(started, fence));
-    Ok(pending.then(|| (session.to_owned(), progress)))
+    let mut transcripts = Transcripts::default();
+    let indexed: Vec<_> = rules.iter().map(Rule::new).filter_map(|mut rule| {
+        rule.lookup_sessions = rule.format == Some(Format::Qoder);
+        if !stop_rule_applies(&rule, first) { return None; }
+        let files = rule.scan();
+        Some((rule, files))
+    }).collect();
+    move |stop| indexed.iter().any(|(rule, files)| rule_needs_stop(&mut transcripts, rule, files, stop, now))
 }
 
 impl EvidenceSource for FileSource {
@@ -332,6 +259,7 @@ impl FileSource {
 
     fn evaluate_sample(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>,
                        sample_end: impl FnOnce() -> DateTime<Utc>) -> SourceReport {
+        self.transcripts.track_qoder_failures(events);
         // Resolve evidence per conversation before counting chats or deciding to release sleep.
         let mut event_by_session = BTreeMap::new();
         for event in events {
@@ -356,6 +284,7 @@ impl FileSource {
         self.had_events = !event_by_session.is_empty();
         let mut sessions = BTreeSet::new();
         let mut recent = HashSet::new();
+        let mut qoder_trees: Vec<_> = self.history.rules.iter().map(|_| QoderTrees::default()).collect();
         let mut renewed_hooks = BTreeSet::new();
         let mut reasons = vec![];
         let mut working = false;
@@ -379,34 +308,41 @@ impl FileSource {
                 && stale_hook_labels.contains(agent_label(&rule.base.to_string_lossy())))
                 .and_then(|since| (now - since).to_std().ok());
             let window = hook_window.map_or(rule.window, |w| w.max(rule.window));
+            if let Some(i) = indexed_rule.output_for.filter(|_| rule.format == Some(Format::Qoder)) {
+                let mut sample = super::qoder_shell::ShellSample {
+                    known: self.transcripts.known_qoder_owners(), reverse_failed: false, history: &self.history, rule, primary: &index[i], outputs: files,
+                    events: &event_by_session, transcripts: &mut self.transcripts, trees: &mut qoder_trees[i],
+                    recent: &mut recent, now: observed_at, cutoff: progress_since,
+                };
+                let recovery = self.shell_recovery.entry(rule_index).or_default();
+                let shells = sample.collect(recovery, now_sys.checked_sub(window), revision);
+                fresh_qoder_output |= shells.uses_receipts;
+                if shells.unreadable {
+                    self.evaluated_revision = None;
+                    self.unreadable_revision = revision;
+                }
+                for (path, shell) in shells.tasks {
+                    let key = ("Qoder".to_owned(), shell.session);
+                    if !shell.meets_cutoff {
+                        self.cutoff_excluded |= self.previous_sessions.contains(&key);
+                        continue;
+                    }
+                    working = true;
+                    if reasons.is_empty() {
+                        reasons.push(Reason { source: "file".into(), tool: key.0.clone(),
+                            task: shell.owner.strip_prefix(&rule.base).unwrap_or(&shell.owner).display().to_string(),
+                            detail: path.display().to_string() });
+                    }
+                    working_files.insert((rule_index, path), Some(shell.owner));
+                    sessions.insert(key.clone());
+                    renewed_hooks.insert(key);
+                }
+                continue;
+            }
             for (evidence, evidence_meta, mtime) in files.fresh(now_sys.checked_sub(window), observed_at.into()) {
                 let (f, meta, output_task) = if let Some(i) = indexed_rule.output_for {
                     if evidence_meta.len() == 0 { continue; }
-                    let direct = super::background::primary_for(rule, evidence);
-                    let (primary, task) = if rule.format == Some(Format::Qoder) {
-                        let Some(task) = evidence.file_stem().and_then(|id| id.to_str())
-                            .filter(|id| super::cli_tasks::shell_task_id(id)) else { continue };
-                        fresh_qoder_output = true;
-                        let mut candidates = self.transcripts.known_qoder_owners(evidence);
-                        candidates.extend(direct.map(|(p, _)| p));
-                        let mut resolve = |paths| self.transcripts.qoder_owner(paths, &rule.base, &index[i], evidence, task, observed_at, &mut recent);
-                        let owner = resolve(candidates).and_then(|owner| match owner {
-                            Some(path) => Ok(Some(path)),
-                            None => resolve(self.history.qoder_owners(rule, index[i].cached, evidence)?),
-                        });
-                        match owner {
-                            Ok(Some(path)) => (path, task),
-                            Ok(None) => continue,
-                            Err(()) => {
-                                self.evaluated_revision = None;
-                                self.unreadable_revision = revision;
-                                continue;
-                            }
-                        }
-                    } else {
-                        let Some(owner) = direct else { continue };
-                        owner
-                    };
+                    let Some((primary, task)) = super::background::primary_for(rule, evidence) else { continue };
                     let Some((f, meta)) = index[i].entry(&primary) else { continue };
                     (f, meta, Some(task))
                 } else {
@@ -417,7 +353,7 @@ impl FileSource {
                 let worker_root = qoder_projects.filter(|base| qoder_worker_path(base, f));
                 let mut session_id = None;
                 if let Some(base) = worker_root {
-                    match qoder_agent_progress(&mut self.transcripts, base, files, f, &event_by_session, observed_at, &mut recent) {
+                    match qoder_agent_progress(&mut qoder_trees[rule_index], &mut self.transcripts, base, files, f, &event_by_session, observed_at, &mut recent) {
                         Ok(Some((id, at))) => {
                             if at > observed_at || now_sys.duration_since(at.into()).is_ok_and(|age| age > rule.window) { continue; }
                             has_progress &= progress_since.is_none_or(|cutoff| at >= cutoff);
@@ -431,13 +367,6 @@ impl FileSource {
                         }
                     }
                 }
-                let output_parent = (output_task.is_some() && rule.format == Some(Format::Qoder))
-                    .then(|| super::qoder_receipts::sidechain_parent(&rule.base, f)).flatten();
-                let parent_restart = output_parent.as_deref().and_then(|parent| {
-                    let id = parent.file_stem()?.to_str()?;
-                    let hook = event_by_session.get(&("Qoder", id))?;
-                    Some(!hook.active && self.transcripts.parent_supersedes(parent, hook))
-                }).unwrap_or(false);
                 let mut parsed = None;
                 if worker_root.is_none() && let Some(format) = rule.format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
                     if need_count { recent.insert(f.clone()); }
@@ -461,7 +390,7 @@ impl FileSource {
                 };
                 if worker_root.is_none() && let Some(event) = event_by_session.get(&(key.0.as_str(), key.1.as_str())) {
                     if let Some(log) = parsed {
-                        if parent_restart || (output_parent.is_none() && log.supersedes(event)) { self.superseded.insert(key.clone(), event.observed_at); }
+                        if log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
                         if !self.superseded.contains_key(&key) {
                             if event.active && (output_progress || log.active()) && has_progress {
                                 remember_file();
@@ -507,7 +436,16 @@ impl FileSource {
                 if reasons.is_empty() {
                     reasons.push(Reason { source: "hook".into(), tool: label.into(), task: id.into(), detail: "任务事件".into() });
                 }
-            } else { ended.insert(key); }
+            } else {
+                let ambiguous_end = event.qoder_turn_stop || event.qoder_failure_at == Some(event.observed_at);
+                if !working && ambiguous_end && self.previous_sessions.contains(&key)
+                    && super::qoder_tree::has_unfinished_work(event, &self.working_files, &self.history.rules,
+                        &index, &mut qoder_trees, &mut self.transcripts, observed_at, &mut recent).unwrap_or(true) {
+                    ended.remove(&key);
+                } else {
+                    ended.insert(key);
+                }
+            }
         }
         let explicit_end = !working && !self.previous_sessions.is_empty() && self.previous_sessions.is_subset(&ended);
         if need_count {
@@ -577,7 +515,7 @@ mod tests {
         let cutoff = now - chrono::Duration::seconds(30);
         let old = cutoff - chrono::Duration::seconds(1);
         let fresh = cutoff + chrono::Duration::seconds(1);
-        let mut hook = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, tool: "qoder".into(), session_id: "a".into(), active: true, turn_id: None, observed_at: old };
+        let mut hook = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "qoder".into(), session_id: "a".into(), active: true, turn_id: None, observed_at: old };
         let tick = |source: &mut FileSource, hook: &HookState| source.evaluate_with_cutoff(now, std::slice::from_ref(hook), Some(cutoff));
         assert!(!tick(&mut source, &hook).working, "expired hook alone");
         let write = |id, time: DateTime<Utc>| {
@@ -627,7 +565,7 @@ mod tests {
                 fs::rename(replacement, &primary).unwrap();
             };
             write_primary(&[&prompt, &launch]);
-            let hook = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, tool: "antigravity".into(), session_id: "chat".into(), active: true,
+            let hook = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "antigravity".into(), session_id: "chat".into(), active: true,
                 turn_id: None, observed_at: now - chrono::Duration::minutes(6) };
             let mut source = FileSource::new(vec![rule.clone()]);
             let tick = |src: &mut FileSource, events: &[HookState]| src.evaluate_with_cutoff(now, events, Some(cutoff));
@@ -739,6 +677,7 @@ mod tests {
         let mut hook = HookState {
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
+            qoder_failure_at: None,
             tool: "codex".into(),
             session_id: "c".into(),
             turn_id: Some("first".into()),
@@ -799,6 +738,7 @@ mod tests {
         let mut hook = HookState {
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
+            qoder_failure_at: None,
             tool: "qoder".into(),
             session_id: "q".into(),
             turn_id: None,
@@ -862,6 +802,7 @@ mod tests {
         let mut hook = HookState {
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
+            qoder_failure_at: None,
             tool: "antigravity".into(),
             session_id: "a".into(),
             turn_id: None,
@@ -914,6 +855,7 @@ mod tests {
         let hook = HookState {
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
+            qoder_failure_at: None,
             tool: "qoder".into(),
             session_id: "q".into(),
             turn_id: None,
@@ -1165,6 +1107,7 @@ mod tests {
         let stop = HookState {
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
+            qoder_failure_at: None,
             tool: "codex".into(), session_id: "parent".into(), turn_id: Some("p".into()),
             active: false, observed_at: cutoff - chrono::Duration::minutes(1),
         };

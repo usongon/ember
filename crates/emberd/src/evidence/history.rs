@@ -478,9 +478,13 @@ impl History {
         for ((i, path), owner) in active {
             let rule = &self.rules[*i];
             let mtime = index[*i].metadata(path).and_then(|m| m.modified().ok());
-            if mtime.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age <= rule.window)
-                && cutoff.is_none_or(|since| t >= since)) { continue; }
-            views[*i].check(rule, path);
+            let expiring = !mtime.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age <= rule.window)
+                && cutoff.is_none_or(|since| t >= since));
+            // A shell's output can stay fresh after its owner receives TaskStop
+            // or a completion on an independently buffered transcript FD.
+            let qoder_shell = rule.output_for.is_some_and(|i| self.rules[i].lookup_sessions);
+            if !expiring && !qoder_shell { continue; }
+            if expiring { views[*i].check(rule, path); }
             if let (Some(i), Some(primary)) = (rule.output_for, owner) {
                 let primary_rule = &self.rules[i];
                 views[i].check(primary_rule, primary);
@@ -530,8 +534,10 @@ impl History {
                 let mut pending = changes.pending.lock().unwrap();
                 pending.receipts_requested = true;
                 changes.wake.notify_one();
-            } else {
-                if !receipts.update(&rule.base, &rule.base, files.by_path.iter()) { return Err(()); }
+            } else if !receipts.update(&rule.base, &rule.base, files.by_path.iter()) {
+                // A synchronous failed bootstrap has no worker to finish its request.
+                receipts.suspend();
+                return Err(());
             }
         }
         Ok(receipts.owners(output))
@@ -653,21 +659,34 @@ impl MetadataProbe {
         self.through = None;
     }
 
+    fn batch_delay(&self, window: Duration, entries: usize) -> Duration {
+        // Reserve half the freshness window for spacing the batches. After
+        // the normal between-pass pause (at most window/3 for valid rules),
+        // the remainder absorbs filesystem and scheduling latency.
+        let batches = u32::try_from(entries.div_ceil(PROBE_BATCH)).unwrap_or(u32::MAX).max(1);
+        ROOT_INTERVAL.min(self.interval).min((window / 2) / batches)
+    }
+
     fn refresh(&mut self, rule: &Rule, index: &RwLock<Vec<FileIndex>>, i: usize) -> bool {
-        let batch: Vec<_> = {
+        let (batch, entries) = {
             let state = index.read().unwrap();
+            let paths = &state[i].by_path;
             if self.after.is_none() {
-                self.through = state[i].by_path.last_key_value().map(|(p, _)| p.clone());
+                self.through = paths.last_key_value().map(|(p, _)| p.clone());
             }
             let start = self.after.as_deref().map_or(Unbounded, Excluded);
             let end = self.through.as_deref().map_or(Unbounded, Included);
-            state[i].by_path.range::<Path, _>((start, end)).take(PROBE_BATCH)
-                .map(|(path, meta)| (path.clone(), meta.clone())).collect()
+            let batch: Vec<_> = paths.range::<Path, _>((start, end)).take(PROBE_BATCH)
+                .map(|(path, meta)| (path.clone(), meta.clone())).collect();
+            (batch, paths.len())
         };
         // Freeze the upper bound on each pass. Files created during a pass
         // cannot indefinitely postpone checking its lexically earlier files again.
         if batch.len() == PROBE_BATCH && batch.last().map(|(p, _)| p) != self.through.as_ref() {
             self.after = batch.last().map(|(p, _)| p.clone());
+            // Pace cold metadata I/O. Yielding only the mutex would immediately
+            // drain the next batch, even on an idle Mac with healthy FSEvents.
+            self.at = Instant::now() + self.batch_delay(rule.window, entries);
         } else {
             self.reset();
         }
@@ -1070,6 +1089,36 @@ mod tests {
     }
 
     #[test]
+    fn a_large_archive_schedules_a_complete_pass_inside_the_freshness_window() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let sample = dir.join("sample.log");
+        fs::write(&sample, "sample").unwrap();
+        let meta = fs::metadata(sample).unwrap();
+        let rule = Rule::new(&FileRule { glob: format!("{}/*.log", dir.display()), freshness_window_secs: 3 });
+        let batches = 32;
+        let mut indexed = FileIndex::default();
+        indexed.insert((0..batches * PROBE_BATCH).map(|i| (dir.join(format!("cold-{i:04}.log")), meta.clone())).collect());
+        let state = RwLock::new(vec![indexed]);
+        let now = Instant::now();
+        let mut probe = MetadataProbe::new(now, rule.window);
+        probe.refresh(&rule, &state, 0);
+        let delay = probe.at.saturating_duration_since(Instant::now());
+        assert!(delay * (batches as u32 - 1) + probe.interval <= rule.window,
+            "every known path should have a chance to observe a single delayed write");
+        let window = Duration::from_secs(180);
+        let probe = MetadataProbe::new(now, window);
+        let cycle = |files: usize| {
+            let gaps = files.div_ceil(PROBE_BATCH) as u32 - 1;
+            probe.interval + probe.batch_delay(window, files) * gaps
+        };
+        assert_eq!(cycle(1), Duration::from_secs(30));
+        assert_eq!(cycle(4096), Duration::from_secs(92));
+        assert!(cycle(100_000) <= Duration::from_secs(120));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn metadata_pass_reconciles_replacements_deletes_and_symlinks_across_batches() {
         use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -1092,8 +1141,11 @@ mod tests {
         symlink(root.join("outside"), dir.join("nested")).unwrap();
         let mut probe = MetadataProbe::new(Instant::now(), rule.window);
         let mut pass = || {
+            let before = Instant::now();
             let mut changed = probe.refresh(&rule, &index, 0);
             assert!(probe.after.is_some(), "the first batch yields before the tail");
+            assert!(probe.at >= before + ROOT_INTERVAL,
+                "cold history must yield wall-clock time between batches even without events");
             while probe.after.is_some() { changed |= probe.refresh(&rule, &index, 0); }
             changed
         };

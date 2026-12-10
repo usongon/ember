@@ -145,7 +145,13 @@ const QODER_NOTIFICATION_PREFIX: &str = concat!(
 
 // Native notifications put scalar metadata before the free-form summary/result.
 // Read direct envelope elements so a nested or trailing quotation cannot retire work.
-fn terminal_notification(text: &str, format: Format) -> Option<(Option<&str>, Option<&str>)> {
+struct TerminalNotification<'a> {
+    task: Option<&'a str>,
+    agent: Option<&'a str>,
+    failed: bool,
+}
+
+fn terminal_notification(text: &str, format: Format) -> Option<TerminalNotification<'_>> {
     let text = if format == Format::Qoder {
         text.strip_prefix(QODER_NOTIFICATION_PREFIX).unwrap_or(text)
     } else {
@@ -177,7 +183,7 @@ fn terminal_notification(text: &str, format: Format) -> Option<(Option<&str>, Op
         status?,
         "completed" | "failed" | "stopped" | "killed" | "cancelled"
     )
-    .then_some((task, agent))
+    .then_some(TerminalNotification { task, agent, failed: status == Some("failed") })
 }
 
 pub(super) fn shell_task_id(id: &str) -> bool {
@@ -206,28 +212,102 @@ struct Launch<'a> {
     kind: Option<&'a str>,
     task_id: Option<&'a str>,
     output_file: Option<&'a str>,
+    #[serde(borrow)]
+    pid: Option<&'a RawValue>,
+    process_started: Option<bool>,
     #[serde(rename = "task_id")]
     stopped_task_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentLaunch<'a> {
-    is_async: bool,
-    status: &'a str,
-    agent_id: &'a str,
-    task_id: Option<&'a str>,
+#[serde(tag = "status")]
+enum AgentLaunch<'a> {
+    #[serde(rename = "async_launched", rename_all = "camelCase")]
+    Background { is_async: bool, agent_id: &'a str, task_id: Option<&'a str> },
+    #[serde(rename = "teammate_spawned")]
+    Teammate { agent_id: &'a str, teammate_id: &'a str, team_name: &'a str, tmux_session_name: &'a str },
+}
+
+impl<'a> AgentLaunch<'a> {
+    fn identity(self) -> Option<(&'a str, Option<&'a str>)> {
+        let (agent, task) = match self {
+            Self::Background { is_async: true, agent_id, task_id } => (agent_id, task_id),
+            Self::Teammate { agent_id, teammate_id, team_name, tmux_session_name: "in-process" }
+                if teammate_id == agent_id && !team_name.is_empty() => (agent_id, None),
+            _ => return None,
+        };
+        super::qoder_receipts::valid_agent_id(agent)
+            .then_some((agent, task.filter(|id| super::qoder_receipts::agent_task_id(id))))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct CliTasks {
     pub calls: HashMap<String, NativeCall>,
     pub qoder_agents: HashMap<String, QoderAgent>,
+    pub qoder_recorded_dispatch: bool,
     stopped_qoder_tasks: HashMap<String, HashSet<String>>,
     next_stop_retry: Option<DateTime<Utc>>,
     pub qoder_turn_start: Option<DateTime<Utc>>,
-    pub qoder_paths: HashMap<String, (PathBuf, Option<DateTime<Utc>>)>,
+    pub qoder_paths: HashMap<String, QoderShell>,
 }
+
+pub(super) struct QoderShell {
+    pub output: PathBuf,
+    pub backgrounded: Option<DateTime<Utc>>,
+    pub process: Option<ShellProcess>,
+}
+
+pub(super) struct ShellProcess {
+    pid: i32,
+    invoked: DateTime<Utc>,
+    backgrounded: DateTime<Utc>,
+    // A PID that exited or was reused cannot later identify this task.
+    dead: std::cell::Cell<bool>,
+}
+
+impl ShellProcess {
+    fn new(pid: Option<u32>, invoked: Option<DateTime<Utc>>, backgrounded: Option<DateTime<Utc>>) -> Option<Self> {
+        let pid = i32::try_from(pid?).ok().filter(|pid| *pid > 1)?;
+        let invoked = invoked?;
+        let backgrounded = backgrounded.filter(|time| *time >= invoked)?;
+        Some(Self { pid, invoked, backgrounded, dead: std::cell::Cell::new(false) })
+    }
+
+    pub fn candidate(&self) -> bool {
+        !self.dead.get()
+    }
+
+    pub fn running(&self, now: DateTime<Utc>) -> bool {
+        if self.dead.get() || self.backgrounded > now { return false; }
+        let Some(start) = owned_process_start(self.pid) else {
+            self.dead.set(true);
+            return false;
+        };
+        // Native and transcript clocks use different precision. The invocation
+        // can precede automatic backgrounding by minutes.
+        let skew = chrono::Duration::milliseconds(2);
+        let matches = self.invoked.signed_duration_since(start) <= skew
+            && start.signed_duration_since(self.backgrounded) <= skew;
+        self.dead.set(!matches);
+        matches
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn owned_process_start(pid: i32) -> Option<DateTime<Utc>> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // proc_pidinfo initializes the BSD record only when the whole record is returned.
+    let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if read != size { return None; }
+    let info = unsafe { info.assume_init() };
+    if info.pbi_uid != unsafe { libc::getuid() } || info.pbi_pid != pid as u32 || info.pbi_status == libc::SZOMB { return None; }
+    DateTime::from_timestamp(info.pbi_start_tvsec.try_into().ok()?, (info.pbi_start_tvusec * 1000).try_into().ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn owned_process_start(_: i32) -> Option<DateTime<Utc>> { None }
 
 pub(super) struct QoderAgent {
     pub parent_turn: Option<DateTime<Utc>>,
@@ -249,7 +329,7 @@ pub(super) fn qoder_work_row(kind: &str, content: Option<&RawValue>) -> bool {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum NativeCall {
-    Shell,
+    Shell(Option<DateTime<Utc>>),
     Agent(Option<DateTime<Utc>>),
     Stop,
 }
@@ -329,24 +409,29 @@ impl CliTasks {
         format: Format,
         content: Option<&RawValue>,
         tasks: &mut HashMap<String, bool>,
-    ) {
+    ) -> Option<DateTime<Utc>> {
         #[derive(Deserialize)]
         struct Text {
             text: String,
         }
+        let mut failed_launch = None;
         let mut retire = |text: &str| {
-            if let Some((task, agent)) = terminal_notification(text, format) {
-                if let Some(task) = task {
+            if let Some(end) = terminal_notification(text, format) {
+                if let Some(task) = end.task {
                     tasks.remove(task);
                     self.qoder_paths.remove(task);
                 }
                 if format == Format::Qoder {
-                    self.retire_qoder_agent(task, agent);
+                    if end.failed {
+                        failed_launch = end.agent.and_then(|id| self.qoder_agents.get(id))
+                            .and_then(|launch| launch.time);
+                    }
+                    self.retire_qoder_agent(end.task, end.agent);
                 }
             }
         };
         let Some(raw) = content.map(RawValue::get) else {
-            return;
+            return None;
         };
         if raw.starts_with('"') {
             if let Ok(text) = serde_json::from_str::<String>(raw) {
@@ -366,6 +451,7 @@ impl CliTasks {
                 }
             }
         }
+        failed_launch
     }
 
     pub(super) fn clear_qoder_agents(&mut self) {
@@ -397,19 +483,17 @@ impl CliTasks {
         }
     }
 
-    pub(super) fn resolve_stopped_tasks(&mut self, parent: &Path, now: DateTime<Utc>) {
+    pub(super) fn resolve_stopped_tasks(&mut self, path: &Path, now: DateTime<Utc>) {
         if self.stopped_qoder_tasks.is_empty()
             || self.next_stop_retry.is_some_and(|next| now < next)
         {
             return;
         }
-        let Some(base) = parent
-            .parent()
-            .and_then(Path::parent)
-            .filter(|p| p.ends_with(".qoder/projects"))
-        else {
+        let Some(base) = path.ancestors().find(|p| p.ends_with(".qoder/projects")) else {
             return;
         };
+        let root = super::qoder_receipts::sidechain_parent(base, path);
+        let parent = root.as_deref().unwrap_or(path);
         self.stopped_qoder_tasks.retain(|task, candidates| {
             candidates.retain(|agent| self.qoder_agents.contains_key(agent));
             if candidates.is_empty() {
@@ -460,7 +544,7 @@ impl CliTasks {
                         && let Some(id) = block.id
                     {
                         let action = match block.name {
-                            Some("Bash") => NativeCall::Shell,
+                            Some("Bash") => NativeCall::Shell(time),
                             Some("Agent") if format == Format::Qoder && !id.is_empty() => {
                                 NativeCall::Agent(time)
                             }
@@ -487,16 +571,12 @@ impl CliTasks {
                         continue;
                     };
                     if let NativeCall::Agent(_) = action {
-                        if let Ok(launch) = serde_json::from_str::<AgentLaunch>(raw.get())
-                            && launch.is_async
-                            && launch.status == "async_launched"
-                            && super::qoder_receipts::valid_agent_id(launch.agent_id)
+                        if let Some((agent_id, task_id)) = serde_json::from_str::<AgentLaunch>(raw.get())
+                            .ok().and_then(AgentLaunch::identity)
                         {
-                            let task_id = launch
-                                .task_id
-                                .filter(|id| super::qoder_receipts::agent_task_id(id));
+                            self.qoder_recorded_dispatch = true;
                             self.qoder_agents.insert(
-                                launch.agent_id.to_owned(),
+                                agent_id.to_owned(),
                                 QoderAgent {
                                     time,
                                     parent_turn: self.qoder_turn_start,
@@ -537,7 +617,13 @@ impl CliTasks {
                             let Some(path) = qoder_launch(&launch) else {
                                 continue;
                             };
-                            self.qoder_paths.insert(task.to_owned(), (path, time));
+                            let NativeCall::Shell(invoked) = action else { continue };
+                            let pid = launch.pid.filter(|_| launch.process_started != Some(false))
+                                .and_then(|raw| serde_json::from_str(raw.get()).ok());
+                            let process = ShellProcess::new(pid, invoked, time);
+                            self.qoder_paths.insert(task.to_owned(), QoderShell {
+                                output: path, backgrounded: time, process,
+                            });
                         }
                         tasks.insert(task.to_owned(), true);
                     }

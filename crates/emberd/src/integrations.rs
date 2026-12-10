@@ -97,6 +97,11 @@ fn env_dir(key: &str) -> Option<PathBuf> {
     env::var_os(key).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
+pub fn codex_hooks_path() -> Option<String> {
+    let root = env_dir("CODEX_HOME").or_else(|| env_dir("HOME").map(|home| home.join(".codex")))?;
+    std::path::absolute(root.join("hooks.json")).ok()?.into_os_string().into_string().ok()
+}
+
 fn from_env(tool: &str, action: Action) -> Result<Status, String> {
     let home = env_dir("HOME").ok_or(ui_language::text("Could not determine the user's home directory", "无法确定用户主目录"))?;
     run(

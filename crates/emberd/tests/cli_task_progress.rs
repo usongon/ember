@@ -109,6 +109,7 @@ fn stock_cli_progress() {
             let stop = HookState {
                 qoder_turn_stop: false,
                 qoder_hard_stop_at: None,
+                qoder_failure_at: None,
                 tool: name.into(),
                 session_id: session.into(),
                 active: false,
@@ -263,6 +264,7 @@ fn stock_cli_progress() {
         let stop = HookState {
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
+            qoder_failure_at: None,
             tool: "qoder".into(),
             session_id: session.into(),
             active: false,

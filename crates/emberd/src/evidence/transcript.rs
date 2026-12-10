@@ -54,6 +54,8 @@ struct Record<'a> {
     meta: bool,
     #[serde(rename = "isSidechain", default)]
     sidechain: bool,
+    #[serde(rename = "isApiErrorMessage", default)]
+    api_error: bool,
     subtype: Option<&'a str>,
     task_id: Option<&'a str>,
     status: Option<&'a str>,
@@ -108,6 +110,7 @@ struct CodexPayload<'a> {
 
 #[derive(Deserialize)]
 struct Message<'a> {
+    model: Option<&'a str>,
     stop_reason: Option<&'a str>,
     #[serde(borrow)]
     content: Option<&'a serde_json::value::RawValue>,
@@ -250,6 +253,8 @@ pub(super) struct Transcript {
     qoder_parent_closed: bool,
     qoder_child_origin: Option<Boundary>,
     qoder_child_progress: Option<DateTime<Utc>>,
+    qoder_assistant_work: Option<DateTime<Utc>>,
+    qoder_failure: Option<QoderFailure>,
     activity: Activity,
     inode: u64,
     size: u64,
@@ -259,6 +264,20 @@ pub(super) struct Transcript {
     start: Option<Boundary>,
     end: Option<Boundary>,
     other_turn_end: Option<Boundary>,
+}
+
+struct QoderFailure {
+    at: DateTime<Utc>,
+    // If this failure's root turn continued, remember its start and the proving step
+    // even after the user sends another prompt. No per-turn history is retained.
+    continuation: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    failed_child_receipt: Option<DateTime<Utc>>,
+}
+
+impl QoderFailure {
+    fn new(at: DateTime<Utc>) -> Self {
+        Self { at, continuation: None, failed_child_receipt: None }
+    }
 }
 
 impl Transcript {
@@ -291,16 +310,29 @@ impl Transcript {
     }
 
     pub fn owns_output_path(&self, format: Format, task: &str, output: &Path) -> bool {
-        self.owns_output(task) && (format != Format::Qoder || self.cli_tasks.qoder_paths.get(task).is_some_and(|(path, _)| path == output))
+        self.owns_output(task) && (format != Format::Qoder || self.cli_tasks.qoder_paths.get(task).is_some_and(|shell| shell.output == output))
     }
 
     pub fn qoder_outputs(&self) -> impl Iterator<Item = (&Path, &str)> {
         self.cli_tasks.qoder_paths.iter().filter(|(task, _)| self.owns_output(task))
-            .map(|(task, (path, _))| (path.as_path(), task.as_str()))
+            .map(|(task, shell)| (shell.output.as_path(), task.as_str()))
+    }
+
+    pub fn qoder_shell(&self, task: &str) -> Option<&super::cli_tasks::QoderShell> {
+        self.cli_tasks.qoder_paths.get(task).filter(|_| self.owns_output(task))
+    }
+
+    pub fn qoder_turn_after(&self, fence: DateTime<Utc>) -> bool {
+        self.cli_tasks.qoder_turn_start.is_some_and(|turn| turn > fence && Some(turn) <= self.scanned_at)
+    }
+
+    pub fn qoder_shell_after(&self, task: &str, fence: DateTime<Utc>) -> bool {
+        self.cli_tasks.qoder_turn_start.zip(self.qoder_shell(task).and_then(|s| s.backgrounded))
+            .is_some_and(|(turn, time)| turn > fence && turn <= time && Some(time) <= self.scanned_at)
     }
 
     pub fn qoder_launch_at(&self, task: &str) -> Option<DateTime<Utc>> {
-        let launch = self.cli_tasks.qoder_paths.get(task)?.1?;
+        let launch = self.cli_tasks.qoder_paths.get(task)?.backgrounded?;
         let origin = self.qoder_child_started_at()?;
         (origin <= launch && Some(launch) <= self.scanned_at).then_some(origin)
     }
@@ -323,6 +355,13 @@ impl Transcript {
         })
     }
 
+    pub fn qoder_recorded_dispatch(&self) -> bool { self.cli_tasks.qoder_recorded_dispatch }
+
+    pub fn qoder_agents(&self, fence: Option<DateTime<Utc>>) -> impl Iterator<Item = &str> {
+        self.cli_tasks.qoder_agents.keys().map(String::as_str)
+            .filter(move |agent| self.owns_qoder_agent(agent, fence))
+    }
+
     pub fn has_guarded_qoder_agents(&self, hard_stop: DateTime<Utc>) -> bool {
         self.cli_tasks.qoder_agents.keys().any(|agent| !self.owns_qoder_agent(agent, Some(hard_stop)))
     }
@@ -343,6 +382,37 @@ impl Transcript {
 
     pub fn qoder_child_progress(&self) -> Option<DateTime<Utc>> {
         if self.activity == Activity::Working { self.qoder_child_progress } else { None }
+    }
+
+    // A bare StopFailure may come from a child sharing this session ID. Only a
+    // real assistant step in the same root turn can disprove that boundary.
+    fn continued_after_qoder_failure(&self, hook: &HookState) -> bool {
+        let Some(failure) = &self.qoder_failure else { return false };
+        let Some((start, work)) = failure.continuation else { return false };
+        !self.qoder_parent_closed && Some(failure.at) == hook.qoder_failure_at && Some(work) <= self.scanned_at
+            && hook.last_qoder_hard_stop().is_none_or(|stop| start > stop)
+    }
+
+    pub fn qoder_fence(&self, hook: &HookState) -> Option<DateTime<Utc>> {
+        let unresolved = hook.qoder_failure_at.filter(|_| !self.continued_after_qoder_failure(hook));
+        hook.last_qoder_hard_stop().max(unresolved)
+    }
+
+    pub fn qoder_assistant_work(&self) -> Option<DateTime<Utc>> {
+        (self.activity == Activity::Working).then_some(self.qoder_assistant_work).flatten()
+            .filter(|time| Some(*time) <= self.scanned_at)
+    }
+
+    pub fn qoder_worker_fence(&self, hook: &HookState, work: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        if let (Some(failure), Some(work)) = (&self.qoder_failure, work)
+            && Some(failure.at) == hook.qoder_failure_at && work > failure.at
+            && failure.failed_child_receipt.is_some_and(|receipt| Some(receipt) <= self.scanned_at)
+        {
+            // The root retired a known failed agent, while a different, still-owned
+            // worker advanced. Neither the foreground nor unrelated workers inherit this proof.
+            return hook.last_qoder_hard_stop();
+        }
+        self.qoder_fence(hook)
     }
 
     fn antigravity_task<'a>(&self, receipt: &'a str) -> Option<&'a str> {
@@ -377,6 +447,10 @@ impl Transcript {
 
     pub fn supersedes(&self, hook: &HookState) -> bool {
         if !hook.active {
+            if !hook.qoder_turn_stop && hook.qoder_failure_at == Some(hook.observed_at)
+                && self.continued_after_qoder_failure(hook) {
+                return true;
+            }
             return self.start.as_ref().is_some_and(|b| {
                 self.later(b, hook)
                     && !matches!((&hook.turn_id, &b.turn), (Some(a), Some(b)) if a == b)
@@ -494,7 +568,7 @@ impl Transcript {
                     "function_call" if self.activity != Activity::Finished => {
                         self.activity = Activity::Working;
                         if matches!(row.name, Some("Bash" | "PowerShell")) && let Some(id) = row.call_id {
-                            self.cli_tasks.calls.insert(id.to_owned(), super::cli_tasks::NativeCall::Shell);
+                            self.cli_tasks.calls.insert(id.to_owned(), super::cli_tasks::NativeCall::Shell(None));
                         }
                     }
                     "function_call_result" if row.status == Some("completed")
@@ -599,21 +673,57 @@ impl Transcript {
                         if self.activity == Activity::Unknown { self.activity = Activity::MetadataOnly; }
                         return Ok(());
                     }
-                    // Late messages cannot reopen an ended worker. Harness callbacks
-                    // can still retire its background shell, including attachments
-                    // without isSidechain in older transcripts.
+                    // SubagentStop may veto a model's end_turn. Only a later
+                    // assistant step can resume it; a delayed tool result cannot.
                     if sidechain_owner.is_some() && self.activity == Activity::Finished && !callback && row.kind != "result" {
-                        return Ok(());
+                        let paused = self.end.as_ref().and_then(|end| end.after);
+                        let step = self.boundary(row.timestamp.as_ref(), None).after;
+                        let resumed = !self.qoder_parent_closed && !row.meta && row.kind == "assistant"
+                            && paused.is_none_or(|paused| step.is_some_and(|step| step > paused))
+                            && row.message.as_ref().is_some_and(|m| {
+                                !matches!(m.stop_reason, Some("end_turn" | "stop_sequence"))
+                                    && super::cli_tasks::qoder_work_row("assistant", m.content)
+                            });
+                        if !resumed { return Ok(()); }
                     }
                 }
                 if self.id.is_none() {
                     self.id = row.session.map(str::to_owned);
                 }
                 if row.session.is_some() && row.session != self.id() { return Ok(()); }
+                if format == Format::Qoder && row.kind == "assistant"
+                    && (row.api_error || row.message.as_ref().is_some_and(|m| m.model == Some("<synthetic>"))) {
+                    self.qoder_child_progress = None;
+                    self.qoder_assistant_work = None;
+                    if sidechain_owner.is_some() {
+                        self.activity = Activity::Finished;
+                        self.end = Some(self.boundary(row.timestamp.as_ref(), None));
+                    } else if self.activity == Activity::Unknown {
+                        self.activity = Activity::MetadataOnly;
+                    }
+                    return Ok(());
+                }
                 let prompt = row.kind == "user" && !row.meta && row.message.is_some()
                     && !notification
                     && is_user_prompt(line);
                 if format == Format::Qoder && self.qoder_parent_closed && !prompt { return Ok(()); }
+                if format == Format::Qoder && !row.meta
+                    && !notification && row.kind == "assistant"
+                    && let Some(msg) = &row.message
+                    && !matches!(msg.stop_reason, Some("end_turn" | "stop_sequence"))
+                    && super::cli_tasks::qoder_work_row(row.kind, msg.content)
+                    && let Some(time) = row.timestamp.as_ref().and_then(|t| t.as_str())
+                        .and_then(|t| t.parse::<DateTime<Utc>>().ok())
+                {
+                    self.qoder_assistant_work = Some(time);
+                    if sidechain_owner.is_none() && let Some(failure) = &mut self.qoder_failure
+                        && let Some(start) = self.cli_tasks.qoder_turn_start
+                        && start <= failure.at && failure.at < time
+                        && failure.continuation.is_none_or(|(_, seen)| time < seen)
+                    {
+                        failure.continuation = Some((start, time));
+                    }
+                }
                 if sidechain_owner.is_some() && row.sidechain && !row.meta && self.qoder_child_origin.is_some()
                     && !notification
                     && super::cli_tasks::qoder_work_row(row.kind, row.message.as_ref().and_then(|m| m.content))
@@ -625,11 +735,11 @@ impl Transcript {
                         if let Some(attachment) = row.attachment.and_then(|raw| serde_json::from_str::<QueuedNotification>(raw.get()).ok())
                             && attachment.kind == "queued_command" && (attachment.command_mode == Some("task-notification")
                                 || attachment.origin.is_some_and(|origin| origin.kind == Some("task-notification"))) {
-                            self.cli_tasks.retire_notification(format, attachment.prompt, &mut self.pending_tasks);
+                            self.retire_notification(format, attachment.prompt, row.timestamp.as_ref());
                         }
                     }
                     "user" if notification => {
-                        self.cli_tasks.retire_notification(format, row.message.as_ref().and_then(|m| m.content), &mut self.pending_tasks);
+                        self.retire_notification(format, row.message.as_ref().and_then(|m| m.content), row.timestamp.as_ref());
                     }
                     "user" if !row.meta && row.message.is_some() => {
                         if prompt {
@@ -657,7 +767,7 @@ impl Transcript {
                         if let Some(message) = &row.message {
                             self.activity = match message.stop_reason {
                                 Some("end_turn" | "stop_sequence") => {
-                                    self.end = self.pending_tasks.is_empty().then(|| self.boundary(row.timestamp.as_ref(), None));
+                                    self.end = (sidechain_owner.is_some() || self.pending_tasks.is_empty()).then(|| self.boundary(row.timestamp.as_ref(), None));
                                     Activity::Finished
                                 }
                                 _ => Activity::Working,
@@ -705,6 +815,18 @@ impl Transcript {
         Ok(())
     }
 
+    fn retire_notification(&mut self, format: Format, content: Option<&serde_json::value::RawValue>,
+                           timestamp: Option<&serde_json::Value>) {
+        if let Some(launch) = self.cli_tasks.retire_notification(format, content, &mut self.pending_tasks)
+            && let Some(failure) = self.qoder_failure.as_mut()
+            && let Some(at) = timestamp.and_then(|v| v.as_str()).and_then(|t| t.parse().ok())
+            && launch <= failure.at && failure.at <= at
+            && failure.failed_child_receipt.is_none_or(|old| at < old)
+        {
+            failure.failed_child_receipt = Some(at);
+        }
+    }
+
     fn refresh(
         &mut self,
         format: Format,
@@ -726,7 +848,9 @@ impl Transcript {
             return Err(io::Error::other("transcript replaced during indexing"));
         }
         if self.inode != meta.ino() || size <= self.size {
+            let failure = self.qoder_failure.as_ref().map(|f| f.at);
             *self = Self::default();
+            self.qoder_failure = failure.map(QoderFailure::new);
         }
         if format == Format::Antigravity && self.id.is_none() {
             self.id = antigravity_id(path).map(str::to_owned);
@@ -758,7 +882,7 @@ impl Transcript {
             self.cli_tasks.calls.clear();
             self.cli_tasks.qoder_paths.clear();
             self.cli_tasks.clear_qoder_agents();
-        } else if format == Format::Qoder && sidechain_owner.is_none() {
+        } else if format == Format::Qoder {
             self.cli_tasks.resolve_stopped_tasks(path, now);
         }
         self.size = size;
@@ -769,12 +893,38 @@ impl Transcript {
 }
 
 #[derive(Default)]
-pub(super) struct Transcripts(HashMap<PathBuf, Transcript>);
+pub(super) struct Transcripts {
+    logs: HashMap<PathBuf, Transcript>,
+    failures: HashMap<String, DateTime<Utc>>,
+}
 
 impl Transcripts {
-    pub fn known_qoder_owners(&self, output: &Path) -> Vec<PathBuf> {
-        self.0.iter().filter(|(_, log)| log.qoder_outputs().any(|(p, _)| p == output))
-            .map(|(path, _)| path.clone()).collect()
+    pub fn track_qoder_failure(&mut self, hook: &HookState) {
+        if hook.tool == "qoder" && let Some(at) = hook.qoder_failure_at {
+            self.failures.insert(hook.session_id.clone(), at);
+        }
+    }
+
+    pub fn track_qoder_failures(&mut self, hooks: &[HookState]) {
+        self.failures.clear();
+        for hook in hooks { self.track_qoder_failure(hook); }
+    }
+    pub fn cached(&self, path: &Path) -> Option<&Transcript> { self.logs.get(path) }
+
+    pub fn quiet_shell_outputs(&self) -> impl Iterator<Item = &Path> {
+        self.logs.values().flat_map(|log| log.cli_tasks.qoder_paths.iter().filter_map(|(task, shell)| {
+            (log.owns_output(task) && shell.process.as_ref().is_some_and(|p| p.candidate())).then_some(shell.output.as_path())
+        }))
+    }
+
+    pub fn known_qoder_owners(&self) -> HashMap<PathBuf, Vec<PathBuf>> {
+        let mut owners: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for (path, log) in &self.logs {
+            for (output, _) in log.qoder_outputs() {
+                owners.entry(output.to_owned()).or_default().push(path.clone());
+            }
+        }
+        owners
     }
 
     /// Receipt hints can be historical, duplicated or from an earlier turn.
@@ -797,22 +947,10 @@ impl Transcripts {
             retained.insert(path.clone());
             let log = self.inspect(Format::Qoder, &path, meta, now).ok_or(())?;
             if !log.owns_output_path(Format::Qoder, task, output) { continue; }
-            if let Some(parent) = super::qoder_receipts::sidechain_parent(base, &path) {
-                let launch = log.qoder_launch_at(task);
-                let Some(meta) = files.metadata(&parent) else { continue };
-                if !super::qoder_receipts::owned_primary(base, &parent, meta).map_err(|_| ())? { continue; }
-                retained.insert(parent.clone());
-                let log = self.inspect(Format::Qoder, &parent, meta, now).ok_or(())?;
-                if !log.allows_qoder_child(launch) { continue; }
-            }
             if owner.is_some() { return Ok(None); }
             owner = Some(path);
         }
         Ok(owner)
-    }
-
-    pub fn parent_supersedes(&self, path: &Path, hook: &HookState) -> bool {
-        self.0.get(path).is_some_and(|parent| parent.supersedes(hook))
     }
 
     /// Unrecognized formats retain mtime-based protection.
@@ -826,14 +964,25 @@ impl Transcripts {
         if matches!(format, Format::Claude | Format::WorkBuddy)
             && !super::cli_tasks::is_session_log(format, path) {
             // Retain the configured freshness rule without reading auxiliary data.
-            return Some(self.0.entry(path.to_owned()).or_default());
+            return Some(self.logs.entry(path.to_owned()).or_default());
         }
-        let log = self.0.entry(path.to_owned()).or_default();
+        let log = self.logs.entry(path.to_owned()).or_default();
+        if format == Format::Qoder {
+            let failure = path.file_stem().and_then(|id| id.to_str()).and_then(|id| self.failures.get(id)).copied();
+            if failure != log.qoder_failure.as_ref().map(|f| f.at) {
+                // An out-of-order failure may refer to a turn already parsed. Replay
+                // this root once for that boundary, then resume incremental reads.
+                if failure.is_some_and(|f| log.scanned_at.is_some_and(|scanned| f <= scanned)) {
+                    *log = Transcript::default();
+                }
+                log.qoder_failure = failure.map(QoderFailure::new);
+            }
+        }
         if log.refresh(format, path, meta, now).is_err() {
-            self.0.remove(path);
+            self.logs.remove(path);
             return None;
         }
-        self.0.get(path)
+        self.logs.get(path)
     }
 
     pub fn parents<'a, 'p>(
@@ -848,7 +997,7 @@ impl Transcripts {
             return parents;
         }
         let mut known = HashSet::new();
-        for (path, log) in &self.0 {
+        for (path, log) in &self.logs {
             if Format::for_directory(path) != Some(format) {
                 continue;
             }
@@ -911,7 +1060,7 @@ impl Transcripts {
         now: DateTime<Utc>,
         mut checkpoint: impl FnMut(&Path, &str) -> Option<&'a Metadata>,
     ) {
-        self.0.retain(|path, log| {
+        self.logs.retain(|path, log| {
             if recent.contains(path) { return true; }
             let Some(meta) = log.id.as_deref().and_then(|id| checkpoint(path, id)) else { return false };
             if log.inode == meta.ino() && log.size == meta.len() && log.modified == meta.modified().ok() {

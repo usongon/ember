@@ -30,14 +30,18 @@ pub struct HookState {
     /// A callback may start a new turn. Agents launched before this hard stop stay stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qoder_hard_stop_at: Option<DateTime<Utc>>,
+    /// An API failure without an agent identity. The root transcript can prove it continued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qoder_failure_at: Option<DateTime<Utc>>,
 }
 
 impl HookState {
     pub(crate) fn last_qoder_hard_stop(&self) -> Option<DateTime<Utc>> {
         // Pre-upgrade inactive observations don't distinguish ordinary and hard stops.
-        (self.tool == "qoder" && !self.active && !self.qoder_turn_stop)
-            .then_some(self.observed_at)
-            .or(self.qoder_hard_stop_at)
+        self.qoder_hard_stop_at.or_else(|| {
+            (self.tool == "qoder" && !self.active && !self.qoder_turn_stop && self.qoder_failure_at.is_none())
+                .then_some(self.observed_at)
+        })
     }
 }
 
@@ -66,6 +70,24 @@ struct Input {
     session_id: Option<String>,
     turn_id: Option<String>,
     is_interrupt: Option<bool>,
+    agent_id: Option<String>,
+    transcript_path: Option<String>,
+}
+
+impl Input {
+    fn qoder_worker(&self) -> bool {
+        if self.agent_id.as_deref().is_some_and(valid_id) {
+            return true;
+        }
+        let Some(path) = self.transcript_path.as_deref().map(Path::new) else { return false };
+        let Some(workers) = path.parent() else { return false };
+        let session = workers.parent().and_then(Path::file_name).and_then(|s| s.to_str());
+        workers.file_name().is_some_and(|name| name == "subagents")
+            && session.is_some() && session == self.session_id.as_deref()
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && path.file_stem().and_then(|s| s.to_str())
+                .and_then(|name| name.strip_prefix("agent-")).is_some_and(valid_id)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +96,7 @@ enum Event {
     Progress,
     BackgroundWork,
     QoderTurnStop,
+    QoderFailure,
     EndTurn,
     EndSession,
 }
@@ -85,6 +108,8 @@ fn classify(tool: &str, input: &Input) -> Option<Event> {
         input.hook_event_name.as_deref()?
     };
     match (tool, event) {
+        // Qoder uses the parent's session_id even when the failing actor is a child.
+        ("qoder", "StopFailure" | "PostToolUseFailure") if input.qoder_worker() => None,
         ("antigravity", "PreInvocation") | ("codex" | "qoder", "UserPromptSubmit") => {
             Some(Event::Start)
         }
@@ -95,8 +120,8 @@ fn classify(tool: &str, input: &Input) -> Option<Event> {
         ("qoder", "Stop") => Some(Event::QoderTurnStop),
         // Older Antigravity versions omit fullyIdle on Stop.
         ("antigravity", "Stop")
-        | ("codex", "Stop" | "Interrupt")
-        | ("qoder", "StopFailure") => Some(Event::EndTurn),
+        | ("codex", "Stop" | "Interrupt") => Some(Event::EndTurn),
+        ("qoder", "StopFailure") => Some(Event::QoderFailure),
         ("qoder", "PostToolUseFailure") if input.is_interrupt == Some(true) => Some(Event::EndTurn),
         ("qoder", "PostToolUseFailure") => Some(Event::Progress),
         ("codex" | "qoder", "SessionEnd") => Some(Event::EndSession),
@@ -193,17 +218,21 @@ fn merge_qoder(next: &mut Record, prior: &Record, event: Event) {
     let stop = prior.qoder_turn_stopped_at.max(previous.qoder_turn_stop.then_some(previous.observed_at))
         .max(next.qoder_turn_stopped_at);
     let hard = previous.last_qoder_hard_stop().max(state.qoder_hard_stop_at);
+    let failure = previous.qoder_failure_at.max(state.qoder_failure_at).filter(|at| Some(*at) > hard);
     next.turn_started_at = start;
     next.qoder_turn_stopped_at = stop;
     state.qoder_hard_stop_at = hard;
-    if let Some(at) = hard.filter(|time| Some(*time) >= start) {
+    state.qoder_failure_at = failure;
+    // An ordinary Stop after an API failure still ends the foreground, even
+    // when the transcript later proves that the earlier failure was a child's.
+    let blocking_failure = failure.filter(|time| Some(*time) >= stop);
+    if let Some(at) = hard.max(blocking_failure).filter(|time| Some(*time) >= start) {
         state.active = false;
         state.qoder_turn_stop = false;
         state.observed_at = at;
         // A build 10 Stop has no saved kind. Preserve its public form until a
         // new turn starts, then carry the conservative boundary forward.
-        if previous.observed_at == at && !previous.active && !previous.qoder_turn_stop
-            && previous.qoder_hard_stop_at.is_none() {
+        if previous.last_qoder_hard_stop() == Some(at) && previous.qoder_hard_stop_at.is_none() {
             state.qoder_hard_stop_at = None;
         }
     } else if let Some(at) = stop.filter(|time| Some(*time) >= start) {
@@ -289,7 +318,7 @@ fn fresh(state: &HookState, now: DateTime<Utc>, ttl_secs: u32) -> bool {
 }
 
 pub fn read_valid(runtime: &Path, now: DateTime<Utc>, ttl_secs: u32) -> Vec<HookState> {
-    read_records(runtime, now, ttl_secs, &[], None::<fn(&HookState) -> bool>)
+    read_records(runtime, now, ttl_secs, |_| true, None::<fn(&HookState) -> bool>)
 }
 
 /// Only the activity evaluator can determine whether an expired Stop still
@@ -301,19 +330,35 @@ pub fn read_for_activity(
     disabled: &[String],
     pending_background_stop: impl FnMut(&HookState) -> bool,
 ) -> Vec<HookState> {
-    read_records(runtime, now, ttl_secs, disabled, Some(pending_background_stop))
+    read_records(runtime, now, ttl_secs, |tool| !disabled.iter().any(|id| id == tool), Some(pending_background_stop))
+}
+
+/// Disabled tools can still send hooks. Reap expired records off the activity
+/// path, preserving a terminal observation only while it guards native work.
+pub fn prune_disabled(runtime: &Path, cfg: &crate::config::Config, now: DateTime<Utc>) {
+    let mut rules = crate::presets::builtin_file_rules(&[], cfg.preset_freshness_secs);
+    rules.extend(cfg.file_rules.iter().cloned());
+    let mut lookups = std::collections::BTreeMap::new();
+    read_records(runtime, now, cfg.lease_default_ttl_secs,
+        |tool| cfg.disabled_presets.iter().any(|id| id == tool),
+        Some(|stop: &HookState| {
+            let lookup = lookups.entry(stop.tool.clone()).or_insert_with(|| {
+                crate::evidence::file::disabled_stop_lookup(&rules, stop, now)
+            });
+            lookup(stop)
+        }));
 }
 
 fn read_records(
     runtime: &Path,
     now: DateTime<Utc>,
     ttl_secs: u32,
-    disabled: &[String],
+    include: impl Fn(&str) -> bool,
     mut retain_stop: Option<impl FnMut(&HookState) -> bool>,
 ) -> Vec<HookState> {
     let mut states = Vec::new();
     for tool in TOOLS {
-        if disabled.iter().any(|id| id == tool) { continue; }
+        if !include(tool) { continue; }
         let Ok(dir) = tool_dir(runtime, tool, false) else {
             continue;
         };
@@ -342,8 +387,8 @@ fn read_records(
             // Only the activity evaluator prunes expired records. Status and doctor are read-only.
             let Some(retain_stop) = retain_stop.as_mut() else { continue };
             let mut guard = state.clone();
-            if tool == "qoder" && guard.active && let Some(at) = guard.qoder_hard_stop_at {
-                // Only the earlier hard stop survives expiry of a callback or heartbeat.
+            if tool == "qoder" && guard.active && let Some(at) = guard.qoder_hard_stop_at.max(guard.qoder_failure_at) {
+                // Keep any boundary still guarding child work after a callback expires.
                 guard.active = false;
                 guard.observed_at = at;
             }
@@ -421,11 +466,12 @@ fn consume(
     let state = HookState {
         tool: tool.to_owned(),
         session_id: id,
-        active: !matches!(event, Event::QoderTurnStop | Event::EndTurn | Event::EndSession),
+        active: !matches!(event, Event::QoderTurnStop | Event::QoderFailure | Event::EndTurn | Event::EndSession),
         observed_at: now,
         turn_id,
         qoder_turn_stop: event == Event::QoderTurnStop,
         qoder_hard_stop_at: (tool == "qoder" && matches!(event, Event::EndTurn | Event::EndSession)).then_some(now),
+        qoder_failure_at: (event == Event::QoderFailure).then_some(now),
     };
     (
         output,
@@ -543,7 +589,8 @@ mod tests {
         assert!(observe("StopFailure", 1));
         let read = || serde_json::to_value(&read_valid(&runtime, base + chrono::Duration::seconds(10), 900)[0]).unwrap();
         assert_eq!(read()["active"], false);
-        assert!(read().get("qoder_turn_stop").is_none());
+        assert_eq!(read()["qoder_turn_stop"], true);
+        assert_eq!(read()["qoder_failure_at"], serde_json::json!(base + chrono::Duration::seconds(1)));
         assert!(!observe("PostToolUse", 3));
 
         // A hard stop from before a new turn fences old launches, but the newer
@@ -571,7 +618,7 @@ mod tests {
         let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let now = Utc::now();
         let cutoff = now - chrono::Duration::minutes(5);
-        let stop = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, tool: "antigravity".into(), session_id: "chat".into(),
+        let stop = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "antigravity".into(), session_id: "chat".into(),
             active: false, observed_at: now - chrono::Duration::minutes(17), turn_id: None};
         apply(&runtime, Event::EndTurn, stop.clone()).unwrap();
         assert!(read_valid(&runtime, now, 900).is_empty());
@@ -621,6 +668,7 @@ mod tests {
         let state = |turn: &str, secs: i64, active| HookState {
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
+            qoder_failure_at: None,
             tool: "codex".into(),
             session_id: "one".into(),
             turn_id: Some(turn.into()),

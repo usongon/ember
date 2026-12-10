@@ -212,7 +212,7 @@ pub(super) fn agent_task_id(id: &str) -> bool {
 }
 
 pub(super) fn valid_agent_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 120 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    !id.is_empty() && id.len() <= 120 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// TaskStop names the task, while an async Agent launch can name only the

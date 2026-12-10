@@ -118,6 +118,9 @@ pub struct RuleStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostics {
+    /// Profile used by the service for its Codex hook diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_hooks_path: Option<String>,
     pub helper: HelperStatus,
     pub desired_disablesleep: bool,
     pub assertions: Vec<String>,

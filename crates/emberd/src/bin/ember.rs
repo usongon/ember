@@ -162,9 +162,19 @@ fn cmd_doctor() {
             for r in &d.file_rules {
                 println!("  [{}{}] {}", if r.base_exists { "在" } else { "缺" }, if r.fresh { "/活" } else { "" }, r.glob);
             }
-            // The daemon caches the Codex warning. Doctor checks both files again below,
-            // including when the user's most recent review cleared the warning.
-            warnings = d.warnings.into_iter().filter(|w| !w.starts_with(emberd::integrations::CODEX_WARNING_PREFIX)).collect();
+            // Only the same profile's live CLI check can replace a cached service warning.
+            let local = emberd::integrations::codex_hooks_path();
+            for warning in d.warnings {
+                if warning.starts_with(emberd::integrations::CODEX_WARNING_PREFIX)
+                    && let Some(path) = &d.codex_hooks_path
+                {
+                    if Some(path) != local.as_ref() {
+                        warnings.push(format!("{path} — {warning}"));
+                    }
+                } else {
+                    warnings.push(warning);
+                }
+            }
         }
         _ => println!("{}", ui_language::text("The Ember daemon is unavailable.", "daemon 未运行，无法 doctor")),
     }

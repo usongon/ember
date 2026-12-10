@@ -2,6 +2,8 @@ pub mod file;
 mod background;
 mod cli_tasks;
 mod qoder_receipts;
+mod qoder_shell;
+mod qoder_tree;
 mod history;
 #[cfg(target_os = "macos")]
 mod fsevents;

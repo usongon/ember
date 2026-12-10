@@ -272,7 +272,13 @@ fn qoder_observes_normal_completion_failures_and_explicit_interrupt() {
         assert_eq!(f.state("qoder"), stopped);
         if name != "Stop" {
             f.event("qoder", json!({"hook_event_name":"Stop", "session_id":id}));
-            assert_eq!(f.state("qoder"), stopped, "a trailing Stop must preserve {name}");
+            let next = f.state("qoder");
+            if name == "StopFailure" {
+                assert!(next.qoder_turn_stop, "a later ordinary Stop still ends the foreground");
+                assert_eq!(next.qoder_failure_at, stopped.qoder_failure_at);
+            } else {
+                assert_eq!(next, stopped, "a trailing Stop must preserve {name}");
+            }
         }
     }
 }
@@ -412,4 +418,97 @@ fn kick_is_delivered_without_waiting_for_a_daemon_reply() {
         serde_json::from_str::<ember_proto::Request>(&line).unwrap(),
         ember_proto::Request::Kick
     );
+}
+
+#[test]
+fn qoder_child_failures_do_not_replace_the_parent_observation() {
+    let f = Home::new();
+    let id = "parent";
+    f.event("qoder", json!({"hook_event_name":"UserPromptSubmit","session_id":id}));
+    let initial = f.state("qoder");
+    for name in ["StopFailure", "PostToolUseFailure"] {
+        f.event("qoder", json!({"hook_event_name":name,"session_id":id,"agent_id":"a1111111111111111",
+            "agent_type":"Explore","is_interrupt":true}));
+        assert_eq!(f.state("qoder"), initial, "{name} was scoped to the child");
+        f.event("qoder", json!({"hook_event_name":name,"session_id":id,"is_interrupt":true,
+            "transcript_path":"/project/parent/subagents/agent-a1111111111111111.jsonl"}));
+        assert_eq!(f.state("qoder"), initial, "{name} carried the child transcript path");
+    }
+    f.event("qoder", json!({"hook_event_name":"StopFailure","session_id":id}));
+    let failed = serde_json::to_value(f.state("qoder")).unwrap();
+    assert_eq!(failed["active"], false);
+    assert_eq!(failed["qoder_failure_at"], failed["observed_at"]);
+    assert!(failed["qoder_hard_stop_at"].is_null());
+}
+
+#[test]
+fn doctor_keeps_the_background_services_warning_for_other_codex_profiles() {
+    let f = Home::new();
+    fs::create_dir_all(f.runtime()).unwrap();
+    let listener = UnixListener::bind(f.runtime().join("ember.sock")).unwrap();
+    let foreground = f.0.join(".codex/hooks.json");
+    let background = f.0.join("other/hooks.json");
+    let expected = [(Some(background.as_path()), true), (Some(foreground.as_path()), false), (None, true)];
+    for (source, keep) in expected {
+        let response = json!({"type":"doctor","helper":{"connected":false},"desired_disablesleep":false,
+            "assertions":[],"config_valid":true,"warnings":["[codex-hooks] background approval missing"],
+            "leases":[],"file_rules":[],"codex_hooks_path":source});
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&client).read_line(&mut request).unwrap();
+                writeln!(client, "{response}").unwrap();
+            });
+            let report = f.cli(&["doctor"]);
+            assert_eq!(report.contains("background approval missing"), keep, "{report}");
+        });
+    }
+}
+
+#[test]
+fn housekeeping_prunes_disabled_sessions_but_keeps_live_task_guards() {
+    if std::env::var_os("EMBER_HOOK_CLEANUP_TEST").is_none() {
+        let home = Home::new();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "housekeeping_prunes_disabled_sessions_but_keeps_live_task_guards"])
+            .env("HOME", &home.0).env("EMBER_HOOK_CLEANUP_TEST", "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let f = Home::new();
+    for id in ["old", "current"] {
+        f.event("codex", json!({"hook_event_name":"Stop","session_id":id}));
+    }
+    f.event("antigravity", json!({"hookEventName":"Stop","conversationId":"guard","fullyIdle":true}));
+    let now = Utc::now();
+    for tool in ["codex", "antigravity"] {
+        for entry in fs::read_dir(f.runtime().join("hooks").join(tool)).unwrap().flatten() {
+            let path = entry.path();
+            let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if record["session_id"] != "current" {
+                record["observed_at"] = json!(now - Duration::days(9));
+                fs::write(path, record.to_string()).unwrap();
+            }
+        }
+    }
+    let brain = f.0.join(".gemini/antigravity/brain");
+    let primary = brain.join("guard/.system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(primary.parent().unwrap()).unwrap();
+    let prompt = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","timestamp":now-Duration::days(10)});
+    let task = json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Tool is running as a background task with task id: guard/task-7"});
+    fs::write(&primary, format!("{prompt}\n{task}\n")).unwrap();
+    let mut cfg = emberd::config::Config::default();
+    cfg.disabled_presets = vec!["codex".into(), "antigravity".into()];
+    cfg.file_rules.push(emberd::config::FileRule {
+        glob: brain.join("*/.system_generated/logs/transcript.jsonl").display().to_string(),
+        freshness_window_secs: 180,
+    });
+    let count = |tool| fs::read_dir(f.runtime().join("hooks").join(tool)).unwrap().count();
+    emberd::hooks::prune_disabled(&f.runtime(), &cfg, now);
+    assert_eq!(count("codex"), 1);
+    assert_eq!(count("antigravity"), 1);
+    fs::remove_file(primary).unwrap();
+    emberd::hooks::prune_disabled(&f.runtime(), &cfg, now);
+    assert_eq!(count("antigravity"), 0);
 }
