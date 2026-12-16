@@ -29,6 +29,8 @@
 "Collapsed" = "Collapsed";
 "Command failed. Please try again." = "Command failed. Please try again.";
 "Configured" = "Configured";
+"Approvals verified" = "Approvals verified";
+"Check the current configuration without changing any hooks or approvals." = "Check the current configuration without changing any hooks or approvals.";
 "Connect" = "Connect";
 "Connected tools report task activity directly to Ember. Choose Connect to update a tool’s user configuration." = "Connected tools report task activity directly to Ember. Choose Connect to update a tool’s user configuration.";
 "Connected · events ignored" = "Connected · events ignored";

@@ -10,6 +10,7 @@ target_dir="${CARGO_TARGET_DIR:-$tmp/target}"
 cargo build --locked --target-dir "$target_dir" -p emberd --bin ember
 cp "$target_dir/debug/ember" "$app/Resources/bin/fixture-ember"
 cp crates/emberd/tests/fixtures/codex "$app/Resources/bin/"
+cp crates/emberd/tests/fixtures/codex-approvals.toml "$app/Resources/"
 cp -R shell/en.lproj shell/zh-Hans.lproj "$app/Resources/"
 cat > "$app/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>

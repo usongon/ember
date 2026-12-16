@@ -304,11 +304,34 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var updatingIntegrations = false
     var dirty: Bool { saved.map { PreferencesDraft($0) != draft } ?? false }
 
-    func refreshIntegrations() async {
+    // Codex replaces config.toml atomically and can add a legacy plugin
+    // baseline separately. Read status only when one of these sources changes.
+    func observeCodexApprovals() async {
+        let env = ProcessInfo.processInfo.environment
+        let home = env["HOME"] ?? NSHomeDirectory()
+        let root = URL(fileURLWithPath: env["CODEX_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.codex")
+        func revisions() -> [Date?] {
+            ["config.toml", "hooks.json", ".hook-trust"].map { name in
+                try? root.appendingPathComponent(name)
+                    .resourceValues(forKeys: [.attributeModificationDateKey]).attributeModificationDate
+            }
+        }
+        var previous = revisions()
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard !updatingIntegrations else { continue }
+            let current = revisions()
+            guard current != previous else { continue }
+            previous = current
+            await refreshIntegrations(automatic: true)
+        }
+    }
+
+    func refreshIntegrations(automatic: Bool = false) async {
         guard !updatingIntegrations else { return }
         updatingIntegrations = true
         defer { updatingIntegrations = false }
-        integrationMessage = ""
+        if !automatic { integrationMessage = "" }
         await readIntegrations()
     }
 
@@ -511,7 +534,7 @@ struct SettingsView: View {
                         Text(name)
                         Spacer()
                         if let state, state.installed != nil {
-                            if let label = state.label(enabled: enabled) {
+                            if let label = state.label(enabled: enabled, tool: id) {
                                 Text(label).font(.caption).foregroundStyle(.secondary)
                             }
                             ForEach(state.availableActions, id: \.self) { action in
@@ -539,6 +562,7 @@ struct SettingsView: View {
                 if model.service != .current { Text(L("Enable or update Ember’s background service to connect a tool.")).font(.callout) }
                 Button(L("Refresh status")) { Task { await settings.refreshIntegrations() } }
                     .controlSize(.small)
+                    .help(L("Check the current configuration without changing any hooks or approvals."))
                 if !settings.integrationMessage.isEmpty { Text(settings.integrationMessage).font(.callout).textSelection(.enabled) }
             }
             .padding(.top, 6)
@@ -581,6 +605,9 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(SettingsWindowFocus().frame(width: 0, height: 0).accessibilityHidden(true))
         .task { await settings.load() }
+        .task(id: eventsExpanded) {
+            if eventsExpanded { await settings.observeCodexApprovals() }
+        }
         .alert(L("Remove background service?"), isPresented: $confirmRemoval) {
             Button(L("Cancel"), role: .cancel) {}
             Button(L("Remove"), role: .destructive) { model.changeService(remove: true) }

@@ -36,7 +36,9 @@ Codex 在持续运行模式中调用 `clock.sleep` 定时等待时，即使合�
 
 从 0.0.2.beta 开始，Antigravity、Codex 和 Qoder 可以直接通知 Ember。打开 Ember 设置，展开「任务开始和结束时通知 Ember」，点想用的工具旁边的「接入」。这一步会把 Ember 的命令加入该工具的个人配置。同一个会话只算一次。
 
-- **Codex** 已接入旧版的用户可点「更新」。Ember 通过 Codex CLI 安装独立的本地插件，其他工具调整全局 Hook 顺序时，Ember 的授权仍然有效。在 Codex 的「设置 → Hooks」或 `/hooks` 中审阅并信任需要的五条命令。以后若授权异常，可从 Ember 菜单点「检查 Codex Hook」查看详情。缺少插件支持时仍可使用全局 Hook。
+- **Codex** 在「设置 → Hooks」或 `/hooks` 中审阅 Ember 的五条命令。旧版用户点「更新」会将共享 Hook 迁移到本地插件，Codex 可能要求为新来源授权一次。此后其他工具调整共享 Hook 的顺序，不会影响插件授权。旧版 CLI 仍可使用共享 Hook。
+
+  展开接入设置后，Ember 会自动核对已保存的授信记录。「刷新状态」只读取配置。如果两边显示不一致，请确认 Ember 和 Codex 使用同一份配置。具体哪些 Hook 可以运行，由 Codex 决定。
 - **Qoder**：重启 IDE 让设置生效。使用 CLI 时，可以在受信任的工作目录输入 `/hooks` 检查。
 - **Antigravity**：在 Customizations → Installed 中确认 Ember 插件已启用。它会区分「已经回复」和「后台还有任务」。
 

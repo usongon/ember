@@ -34,7 +34,9 @@ For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you
 
 For these three tools, Ember can also receive task start and finish events. In Settings, expand **Notify Ember when tasks start and finish** and click **Connect** beside the tool. This adds Ember’s command to the tool’s user configuration. A session reported by both a hook and a log counts once.
 
-- **Codex** — Choose **Update** if you connected an earlier version. Ember uses the Codex CLI to install a local plugin so reordering other tools’ hooks won’t invalidate its approvals. Review the five Ember commands in Codex under **Settings → Hooks** or `/hooks`. If a command needs attention later, click **Review Codex hooks** in Ember’s menu. Older installations without plugin support can still use shared hooks.
+- **Codex** — Review the five Ember commands in **Settings → Hooks** or `/hooks`. If you previously used shared hooks, **Update** moves them to a local plugin. Codex may ask you to approve the new source once. Reordering shared hooks then leaves the plugin’s approvals intact. Older CLIs can still use shared hooks.
+
+  Ember checks saved approvals while the integration settings are open. **Refresh status** only reads the configuration. If the two apps disagree, check that both use the same Codex profile. Codex decides which hooks can run.
 - **Qoder** — Restart the IDE to load the changes. In the CLI, run `/hooks` from a trusted working directory to check.
 - **Antigravity** — Open **Customizations → Installed** and check that Ember is enabled.
 

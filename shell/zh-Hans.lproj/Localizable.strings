@@ -29,6 +29,8 @@
 "Collapsed" = "已收起";
 "Command failed. Please try again." = "命令执行失败，请重试。";
 "Configured" = "已配置";
+"Approvals verified" = "已核实授信";
+"Check the current configuration without changing any hooks or approvals." = "只读取当前配置，不会更改 Hook 或授信记录。";
 "Connect" = "接入";
 "Connected tools report task activity directly to Ember. Choose Connect to update a tool’s user configuration." = "接入后，工具会直接告诉 Ember 任务状态。点击「接入」会更新该工具的个人配置。";
 "Connected · events ignored" = "已接入 · 忽略任务事件";

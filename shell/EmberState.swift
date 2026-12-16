@@ -227,11 +227,12 @@ struct IntegrationStatus: Decodable {
         return update_available == true ? [.update, .disconnect] : [.disconnect]
     }
 
-    func label(enabled: Bool) -> String? {
+    func label(enabled: Bool, tool: String) -> String? {
         guard let installed else { return nil }
         if !enabled { return installed ? L("Connected · events ignored") : L("Auto-detection off") }
         if warning != nil { return L("Review hooks") }
         if installed && last_event_at != nil { return L("Event received") }
+        if installed && tool == "codex" { return L("Approvals verified") }
         return installed ? L("Configured") : nil
     }
 }

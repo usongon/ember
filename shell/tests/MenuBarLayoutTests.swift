@@ -187,7 +187,26 @@ private final class ClickProbe: NSView {
         require((try? Data(contentsOf: shared)) == broken, "disconnect changed unreadable shared hooks")
     }
 
-    private func checkSettingsIntegrations() async {
+    private func checkApprovalRefresh(_ settings: SettingsModel, _ model: Model) async {
+        let resources = Bundle.main.resourceURL!
+        let config = resources.appendingPathComponent("test-home/.codex/config.toml")
+        let before = try! Data(contentsOf: config)
+        let approved = before + (try! Data(contentsOf: resources.appendingPathComponent("codex-approvals.toml")))
+        let window = NSApp.windows.first { $0.isVisible && $0.title == L("Ember Settings") }!
+        model.reviewCodex = true
+        await wait(for: "review of installed plugin") { !model.reviewCodex }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        let height = window.frame.height
+        try! approved.write(to: config, options: .atomic)
+        await wait(for: "visible hook warning to clear after Codex approval") { window.frame.height < height - 12 }
+        await settings.refreshIntegrations()
+        require(settings.integrations["codex"]?.warning == nil, "refresh lost saved approvals")
+        require((try? Data(contentsOf: config)) == approved, "refresh modified Codex settings")
+        try! before.write(to: config, options: .atomic)
+        await wait(for: "visible hook warning after revocation") { window.frame.height >= height - 2 }
+    }
+
+    private func checkSettingsIntegrations(_ model: Model) async {
         let settings = SettingsModel()
         await settings.load()
         guard let saved = settings.saved else {
@@ -205,6 +224,7 @@ private final class ClickProbe: NSView {
         await settings.changeIntegration("codex", .update)
         let plugin = settings.integrations["codex"]
         require(plugin?.installed == true && plugin?.update_available != true, "Codex migration failed: \(settings.integrationMessage)")
+        await checkApprovalRefresh(settings, model)
         await checkCodexRecovery(settings)
         await settings.refreshIntegrations()
         for tool in ["antigravity", "codex", "qoder"] {
@@ -340,7 +360,7 @@ private final class ClickProbe: NSView {
             !self.popover!.isShown && NSApp.windows.contains { $0.isVisible && $0.title == L("Ember Settings") }
         }
         await checkCodexReview(model)
-        await checkSettingsIntegrations()
+        await checkSettingsIntegrations(model)
         print("Menu bar layout checks passed")
         exit(0)
     }
