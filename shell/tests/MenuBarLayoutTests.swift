@@ -242,6 +242,7 @@ private final class ClickProbe: NSView {
         NotificationCenter.default.addObserver(self, selector: #selector(panelShown(_:)), name: NSPopover.didShowNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(shortcutOpened(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         await wait(for: "status button") { self.button != nil }
+        require(button?.toolTip == nil, "status item should not show a hover tooltip")
         // Start with cached grace, as when the user opens an already running app.
         try? await Task.sleep(nanoseconds: 700_000_000)
         click()

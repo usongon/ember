@@ -26,8 +26,6 @@ final class EmberMenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, NSP
         item = status
         guard let button = status.button else { return }
         button.setAccessibilityLabel(L("Ember menu bar"))
-        let release = Bundle.main.object(forInfoDictionaryKey: "EmberReleaseName") as? String
-        button.toolTip = release.map { L("Ember %@", $0) } ?? "Ember"
         button.target = self
         button.action = #selector(statusClicked(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
