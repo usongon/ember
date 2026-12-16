@@ -107,6 +107,16 @@ impl Profile {
         }
     }
 
+    // Codex resolves an explicit CODEX_HOME but keeps the default ~/.codex
+    // and the original filenames in approval keys, even for linked dotfiles.
+    fn source_root(&self) -> PathBuf {
+        if self.explicit {
+            self.root.canonicalize().unwrap_or_else(|_| self.root.clone())
+        } else {
+            self.root.clone()
+        }
+    }
+
     fn read_config(&self) -> Option<UserConfig> {
         match read_status_file(&self.root.join("config.toml")).ok()? {
             Some(text) => toml::from_str(&text).ok(),
@@ -265,20 +275,8 @@ impl Profile {
         } else if found == 0 {
             (Registration::Absent, None)
         } else {
-            // Codex resolves an explicit CODEX_HOME but keeps the default ~/.codex
-            // and the hooks.json filename in its key, even for linked dotfiles.
-            let source = if self.explicit {
-                self.root.canonicalize().ok().map(|p| p.join("hooks.json"))
-            } else {
-                Some(path.clone())
-            };
-            let warning = approval_warning(
-                config.as_ref(),
-                source.as_deref().and_then(Path::to_str),
-                &shared.positions,
-                None,
-                found,
-            );
+            let source = self.source_root().join("hooks.json");
+            let warning = approval_warning(config.as_ref(), source.to_str(), &shared.positions, None, found);
             (Registration::Legacy, warning)
         };
         Ok(Status {
@@ -313,7 +311,7 @@ impl Profile {
                     Some(cfg),
                     Some(plugin::HOOK_SOURCE),
                     &positions,
-                    Some(CONTENT_HASH),
+                    Some(self),
                     CODEX.len(),
                 );
                 (Registration::Connected, warning)
@@ -353,12 +351,12 @@ fn approval_warning(
     config: Option<&UserConfig>,
     source: Option<&str>,
     positions: &[(&str, usize)],
-    content: Option<&str>,
+    plugin: Option<&Profile>,
     found: usize,
 ) -> Option<String> {
     let mut messages = config
         .zip(source)
-        .and_then(|(cfg, key)| approval_messages(cfg, key, positions, content))
+        .and_then(|(cfg, key)| approval_messages(cfg, key, positions, plugin))
         .unwrap_or_else(|| vec![config_unreadable().into()]);
     if found < CODEX.len() {
         messages.insert(0, ui_language::message!("Only {found}/{} Ember hooks are configured. Run ember integrate codex to restore missing hooks.", "仅配置了 {found}/{} 个 Ember Hook。运行 ember integrate codex 可补齐缺少的条目。", CODEX.len()));
@@ -388,7 +386,7 @@ fn approval_messages(
     config: &UserConfig,
     source: &str,
     positions: &[(&str, usize)],
-    content: Option<&str>,
+    plugin: Option<&Profile>,
 ) -> Option<Vec<String>> {
     if config.features.hooks.or(config.features.codex_hooks) == Some(false) {
         return Some(vec![ui_language::text("Hooks are disabled in Codex config.toml. To receive Ember events, enable hooks under [features], then review Ember in /hooks or desktop Settings → Hooks.", "Codex config.toml 已关闭 Hooks。如需接收 Ember 事件，请在 [features] 中启用 hooks，再到 /hooks 或桌面端设置 → Hooks 审阅 Ember 的命令。").into()]);
@@ -400,6 +398,10 @@ fn approval_messages(
     let mut missing = Vec::new();
     let mut disabled = Vec::new();
     let mut different = Vec::new();
+    // Only older approvals without a per-hook content hash can use Codex's
+    // existing baseline. Never create one or override an explicit mismatch.
+    let baseline =
+        std::cell::LazyCell::new(|| plugin.and_then(|p| read_status_file(&p.trust_path()).ok().flatten()));
     for &(event, group) in positions {
         let (native_event, hash) = reference(event)?;
         let key = format!("{source}:{native_event}:{group}:0");
@@ -410,16 +412,17 @@ fn approval_messages(
         let approval: Approval = record.clone().try_into().ok()?;
         if approval.enabled == Some(false) {
             disabled.push(event);
-        } else {
-            match approval.trusted_hash.as_deref() {
-                None | Some("") => missing.push(event),
-                Some(saved)
-                    if saved != hash
-                        || content.is_some_and(|h| approval.trusted_content_hash.as_deref() != Some(h)) =>
-                {
-                    different.push(event)
-                }
-                _ => {}
+        } else if approval.trusted_hash.as_deref().is_none_or(str::is_empty) {
+            missing.push(event);
+        } else if approval.trusted_hash.as_deref() != Some(hash) {
+            different.push(event);
+        } else if plugin.is_some() {
+            let content = approval
+                .trusted_content_hash
+                .as_deref()
+                .or_else(|| baseline.as_deref());
+            if content != Some(CONTENT_HASH) {
+                different.push(event);
             }
         }
     }
@@ -450,7 +453,12 @@ fn approval_messages(
             different.join(", ")
         ));
     }
-    if !messages.is_empty() {
+    if !different.is_empty() && missing.is_empty() && disabled.is_empty() {
+        messages.push(ui_language::text(
+            "Check Ember in /hooks or Settings → Hooks. If Codex shows it as trusted, no further action is needed.",
+            "请在 /hooks 或设置 → Hooks 中核对。若 Codex 已显示信任，无需重复授权。",
+        ).into());
+    } else if !messages.is_empty() {
         messages.push(super::guidance("codex").into());
     }
     Some(messages)
@@ -474,11 +482,11 @@ fn revision(path: &Path) -> Option<Revision> {
     })
 }
 
-/// The daemon reads settings after a metadata change, checking at most once a minute.
+/// Check metadata on the normal two-second tick, coalescing bursts of file events.
 #[derive(Default)]
 pub struct CodexWarning {
     last_check: Option<Instant>,
-    files: Option<[Option<Revision>; 8]>,
+    files: Option<[Option<Revision>; 9]>,
     shared_registered: bool,
     warning: Option<String>,
 }
@@ -497,7 +505,7 @@ impl CodexWarning {
     ) -> Option<String> {
         if self
             .last_check
-            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(60))
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
         {
             return self.warning.clone();
         }
@@ -508,6 +516,7 @@ impl CodexWarning {
         let files = [
             hooks.clone(),
             profile.root.join("config.toml"),
+            profile.trust_path(),
             profile.market_manifest(),
             profile.manifest(),
             profile.plugin_hooks(),

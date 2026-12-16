@@ -4,6 +4,7 @@ use super::{Profile, UserConfig};
 use crate::integrations::{Action, CODEX, handler, plugin::configure_files, read_status_file};
 use crate::ui_language;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
     os::unix::fs::PermissionsExt,
@@ -133,6 +134,19 @@ impl Cli {
 }
 
 impl Profile {
+    // Codex keys its legacy plugin baseline by the length-prefixed user config
+    // path and plugin ID (codex-rs/hooks/src/engine/plugin_trust.rs).
+    pub(super) fn trust_path(&self) -> PathBuf {
+        let root = self.source_root();
+        let config = root.join("config.toml");
+        let mut hash = Sha256::new();
+        for part in [config.as_os_str().as_encoded_bytes(), ID.as_bytes()] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+        root.join(".hook-trust").join(format!("{:x}", hash.finalize()))
+    }
+
     pub(super) fn market(&self) -> PathBuf {
         self.root.join("ember-marketplace")
     }
@@ -260,7 +274,7 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::integrations::{CodexWarning, codex::reference};
+    use crate::integrations::CodexWarning;
     use std::{
         fs,
         time::{Duration, Instant},
@@ -284,14 +298,33 @@ mod tests {
         let mut cache = CodexWarning::default();
         let mut check = |sec| cache.refresh_at(&home, None, now + Duration::from_secs(sec));
         assert!(check(0).unwrap().starts_with("[codex-hooks]"));
-        // Native fixture from Codex 0.178.0-alpha.5 hooks/list.
         let content = "sha256:ed7ced156ee9d5211f78c33afa105e39ebe51d617abdc2990ec877e7f74d54aa";
-        for event in CODEX {
-            let (key, hash) = reference(event).unwrap();
-            text.push_str(&format!("[hooks.state.'ember@ember-local:hooks/hooks.json:{key}:0:0']\ntrusted_hash='{hash}'\ntrusted_content_hash='{content}'\n"));
-        }
+        text.push_str(include_str!("../../../tests/fixtures/codex-approvals.toml"));
         fs::write(&path, &text).unwrap();
-        assert!(check(60).is_none());
+        assert!(
+            check(2).is_none(),
+            "a new approval must clear the menu warning on the next tick"
+        );
+        let legacy = text.replace(&format!("trusted_content_hash = \"{content}\""), "");
+        let baseline = profile.trust_path();
+        fs::write(&path, &legacy).unwrap();
+        assert!(check(4).is_some());
+        assert!(!baseline.exists(), "only Codex may create a trust baseline");
+        fs::create_dir_all(baseline.parent().unwrap()).unwrap();
+        fs::write(&baseline, content).unwrap();
+        assert!(
+            check(6).is_none(),
+            "Codex accepts a matching legacy content baseline"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        fs::write(&baseline, "sha256:changed").unwrap();
+        assert!(check(8).is_some());
+        fs::write(&path, &text).unwrap();
+        assert!(
+            check(10).is_none(),
+            "explicit approvals take precedence over the old baseline"
+        );
+        fs::write(&baseline, content).unwrap();
         let hooks = profile.root.join("hooks.json");
         fs::write(
             &hooks,
@@ -301,7 +334,7 @@ mod tests {
         assert!(check(120).is_none());
         fs::remove_file(hooks).unwrap();
         fs::write(&path, text.replacen(content, "sha256:different", 1)).unwrap();
-        assert!(check(180).unwrap().contains("UserPromptSubmit"));
+        assert!(check(180).unwrap().contains("PostToolUse"));
         fs::write(&path, &text).unwrap();
         assert!(check(240).is_none());
         let cached = profile.plugin_hooks();

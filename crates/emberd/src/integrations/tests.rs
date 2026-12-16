@@ -307,8 +307,7 @@ fn codex_snapshot_tracks_changes_without_waiting_for_the_configuration_writer() 
     });
     assert!(message.starts_with(super::CODEX_WARNING_PREFIX) && message.contains("/hooks"));
     fs::write(&config, "[features]\nhooks = false\n").unwrap();
-    assert_eq!(check(150).as_deref(), Some(message.as_str()));
-    let disabled = check(180).unwrap();
+    let disabled = check(122).unwrap();
     assert_ne!(disabled, message);
     fs::write(&config, "[feature").unwrap();
     assert!(check(240).unwrap().contains("config.toml"));

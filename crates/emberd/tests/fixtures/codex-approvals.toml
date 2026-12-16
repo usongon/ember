@@ -1,0 +1,20 @@
+# Saved by Codex CLI 0.178.0-alpha.5 /hooks in an isolated Ember test profile.
+[hooks.state."ember@ember-local:hooks/hooks.json:post_tool_use:0:0"]
+trusted_hash = "sha256:5ffb1640dacf8a644f907913d0024aec4b5a3f174b0daba97bf8ec1758ce4026"
+trusted_content_hash = "sha256:ed7ced156ee9d5211f78c33afa105e39ebe51d617abdc2990ec877e7f74d54aa"
+
+[hooks.state."ember@ember-local:hooks/hooks.json:session_end:0:0"]
+trusted_hash = "sha256:a1d8897b3a6eaf14a345f47702085501a3a7c2d7dd39cf2530561237c4a035db"
+trusted_content_hash = "sha256:ed7ced156ee9d5211f78c33afa105e39ebe51d617abdc2990ec877e7f74d54aa"
+
+[hooks.state."ember@ember-local:hooks/hooks.json:user_prompt_submit:0:0"]
+trusted_hash = "sha256:effc4e4c16d1b7b9b71d44fc69281fd81d4d71ab3e44fadf222de81fd4b84366"
+trusted_content_hash = "sha256:ed7ced156ee9d5211f78c33afa105e39ebe51d617abdc2990ec877e7f74d54aa"
+
+[hooks.state."ember@ember-local:hooks/hooks.json:stop:0:0"]
+trusted_hash = "sha256:aa6e0aabe4e3f83a9c86bc57539dafc5f2d4b435e1dba4c1229866c569291d3b"
+trusted_content_hash = "sha256:ed7ced156ee9d5211f78c33afa105e39ebe51d617abdc2990ec877e7f74d54aa"
+
+[hooks.state."ember@ember-local:hooks/hooks.json:interrupt:0:0"]
+trusted_hash = "sha256:377288423dc8d9bfcd676a098d1bf84959d7ce77fdb3be9765ff84e9e9626f4a"
+trusted_content_hash = "sha256:ed7ced156ee9d5211f78c33afa105e39ebe51d617abdc2990ec877e7f74d54aa"
