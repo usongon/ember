@@ -124,8 +124,8 @@ on run argv
       set arrangement of vo to not arranged
       set icon size of vo to 96
       set background picture of vo to file ".background:background.png"
-      set position of item "Ember.app" of container window to {160, 210}
-      set position of item "Applications" of container window to {500, 210}
+      set position of item "Ember.app" of container window to {160, 150}
+      set position of item "Applications" of container window to {500, 150}
       close
     end tell
   end tell
