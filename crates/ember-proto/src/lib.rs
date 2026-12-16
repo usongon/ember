@@ -185,17 +185,16 @@ pub mod lease_io {
         fs::rename(&tmp, path)?;
         Ok(())
     }
+    pub fn read(path: &Path) -> Option<LeaseRecord> {
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
     pub fn read_all(dir: &Path) -> Vec<LeaseRecord> {
         let mut out = Vec::new();
         let Ok(entries) = fs::read_dir(dir) else { return out };
         for e in entries.flatten() {
             let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(bytes) = fs::read(&p) {
-                    if let Ok(rec) = serde_json::from_slice::<LeaseRecord>(&bytes) {
-                        out.push(rec);
-                    }
-                }
+            if p.extension().is_some_and(|ext| ext == "json") && let Some(rec) = read(&p) {
+                out.push(rec);
             }
         }
         out

@@ -103,16 +103,16 @@ impl LeaseSource {
         for rec in &out.write_back {
             if !valid_id(&rec.id) { continue; }
             let p = self.path(&rec.id);
-            if let Some(cur) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
-                if cur.state == LeaseState::Active && cur.updated_at == rec.updated_at {
-                    let _ = ember_proto::lease_io::write_atomic(&p, rec);
-                }
+            if let Some(cur) = ember_proto::lease_io::read(&p)
+                && cur.state == LeaseState::Active && cur.updated_at == rec.updated_at
+            {
+                let _ = ember_proto::lease_io::write_atomic(&p, rec);
             }
         }
         for id in &out.delete {
             if !valid_id(id) { continue; }
             let p = self.path(id);
-            if let Some(cur) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
+            if let Some(cur) = ember_proto::lease_io::read(&p) {
                 let decided = out.verdicts.iter().find(|(i, _)| i == id).map(|(_, v)| *v);
                 let still = match decided {
                     Some(LeaseVerdict::Released) => cur.state == LeaseState::Released,

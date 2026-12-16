@@ -116,7 +116,7 @@ fn cmd_lease(args: &[String]) {
             let id = get("--id").expect("--id 必填");
             if !valid_id(&id) { eprintln!("非法 id: {id}"); std::process::exit(1); }
             let p = lease_path(&id);
-            match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
+            match lease_io::read(&p) {
                 Some(mut rec) => {
                     rec.updated_at = Utc::now();
                     let _ = lease_io::write_atomic(&p, &rec);
@@ -130,7 +130,7 @@ fn cmd_lease(args: &[String]) {
             let id = get("--id").expect("--id 必填");
             if !valid_id(&id) { eprintln!("非法 id: {id}"); std::process::exit(1); }
             let p = lease_path(&id);
-            match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<LeaseRecord>(&b).ok()) {
+            match lease_io::read(&p) {
                 Some(mut rec) => {
                     rec.state = LeaseState::Released;
                     rec.updated_at = Utc::now();
