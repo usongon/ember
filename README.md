@@ -24,17 +24,21 @@ Ember watches local session logs. In Antigravity, Claude Code, Qoder and WorkBud
 
 In Qoder, the main conversation can finish a reply while a subagent or a background Bash command keeps working. Ember groups their activity under one conversation. For a silent Bash command, Ember can also verify the process recorded by Qoder. With the lid closed on battery, a silent process gets only the configured progress window.
 
-For Codex, Ember follows conversation and worker rollouts, including older conversations resumed in the desktop app. It checks for writes while the log file is still open. Terminal output held in memory is invisible until Codex writes another event. For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you control can send its own heartbeat with `ember lease`, or you can choose **Stay awake for one hour** in the menu.
+For Codex, Ember follows conversation and worker logs, including older chats resumed in the desktop app. When an ordinary tool call is waiting for a result without a hook, Ember can keep the Mac awake for up to 10 minutes from the start of the call. On battery with the lid closed, the normal activity limits apply to these calls.
+
+When Codex schedules a wait with `clock.sleep` in persistent mode, Ember covers the planned wait even on battery with the lid closed. It allows 30 seconds for the result to arrive, with a total limit of one hour per wait. This extra protection ends as soon as the call returns or the turn ends. Low-battery and thermal protection still apply.
+
+For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you control can send its own heartbeat with `ember lease`, or you can choose **Stay awake for one hour** in the menu.
 
 ### Connect task events for Codex, Qoder, or Antigravity
 
 For these three tools, Ember can also receive task start and finish events. In Settings, expand **Notify Ember when tasks start and finish** and click **Connect** beside the tool. This adds Ember’s command to the tool’s user configuration. A session reported by both a hook and a log counts once.
 
-- **Codex** — Review Ember’s five lifecycle hooks in the CLI’s `/hooks` menu or the desktop app’s Hooks settings and trust the ones you want to run. If events still do not arrive, run `ember doctor` to check their saved approvals. Changes to the hook list can require a new review in Codex.
+- **Codex** — Choose **Update** if you connected an earlier version. Ember uses the Codex CLI to install a local plugin so reordering other tools’ hooks won’t invalidate its approvals. Review the five Ember commands in Codex under **Settings → Hooks** or `/hooks`. If a command needs attention later, click **Review Codex hooks** in Ember’s menu. Older installations without plugin support can still use shared hooks.
 - **Qoder** — Restart the IDE to load the changes. In the CLI, run `/hooks` from a trusted working directory to check.
 - **Antigravity** — Open **Customizations → Installed** and check that Ember is enabled.
 
-Choose **Disconnect** to remove the integration. If a tool stops sending events, its last event expires after 15 minutes by default. Turning off a tool under **Automatically detected tools** disables its built-in log rules and makes Ember ignore its official task events. Custom rules and leases still work. Run `ember doctor` to see whether a configured integration is being ignored.
+Choose **Disconnect** to remove the integration. If Codex plugin files are missing, you can choose **Repair** or **Disconnect**. If a tool stops sending events, its last event expires after 15 minutes by default. Turning off a tool under **Automatically detected tools** disables its built-in log rules and makes Ember ignore its official task events. Custom rules and leases still work. Run `ember doctor` to see whether a configured integration is being ignored.
 
 ## Keep a MacBook running with the lid closed
 
