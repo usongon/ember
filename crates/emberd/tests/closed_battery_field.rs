@@ -28,6 +28,7 @@ fn periodic_task_output_keeps_lid_protection_until_the_task_stalls() {
         .set_modified(start.into())
         .unwrap();
     let hook = HookState {
+        codex_boundary_at: None, guard_only: false,
         qoder_turn_stop: false,
         qoder_hard_stop_at: None,
         qoder_failure_at: None,

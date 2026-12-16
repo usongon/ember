@@ -107,6 +107,7 @@ fn stock_cli_progress() {
         transcript(&log, &rows, old);
         if name == "qoder" {
             let stop = HookState {
+                codex_boundary_at: None, guard_only: false,
                 qoder_turn_stop: false,
                 qoder_hard_stop_at: None,
                 qoder_failure_at: None,
@@ -262,6 +263,7 @@ fn stock_cli_progress() {
             assert!(tick(&mut watching).working && watching.ready());
         }
         let stop = HookState {
+            codex_boundary_at: None, guard_only: false,
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
             qoder_failure_at: None,

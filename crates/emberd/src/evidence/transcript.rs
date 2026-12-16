@@ -7,7 +7,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
@@ -87,6 +87,43 @@ struct QueuedNotification<'a> {
     origin: Option<Origin<'a>>,
 }
 
+// Both windows start at launch. A scheduled wait includes a little time for
+// Codex to flush its result, but a lost result must never hold indefinitely.
+const CODEX_CALL_WINDOW: Duration = Duration::from_secs(600);
+const CODEX_WAKE_BUFFER: Duration = Duration::from_secs(30);
+pub(super) const CODEX_SLEEP_LIMIT: Duration = Duration::from_secs(3_600);
+
+enum CodexCall {
+    Tool(SystemTime),
+    Sleep(CodexWait),
+}
+
+struct CodexWait {
+    start: SystemTime,
+    window: Duration,
+    turn: Option<String>,
+}
+
+impl CodexWait {
+    fn pending(&self, now: SystemTime) -> bool {
+        now.duration_since(self.start).is_ok_and(|age| age <= self.window)
+    }
+
+    fn different_turn(&self, hook: &HookState) -> bool {
+        matches!((&self.turn, &hook.turn_id), (Some(a), Some(b)) if a != b)
+    }
+
+    // A prompt hook may be the only evidence that a new turn began.
+    // A later heartbeat from this very turn does not cancel its timer.
+    fn replaced_by(&self, hook: &HookState) -> bool {
+        if !hook.active { return false; }
+        if self.turn.is_none() || hook.turn_id.is_none() {
+            return hook.codex_boundary_at.is_some_and(|at| SystemTime::from(at) > self.start);
+        }
+        self.different_turn(hook) && SystemTime::from(hook.observed_at) >= self.start
+    }
+}
+
 #[derive(Deserialize)]
 struct CodexRecord<'a> {
     #[serde(rename = "type")]
@@ -103,9 +140,29 @@ struct CodexPayload<'a> {
     kind: Option<&'a str>,
     id: Option<&'a str>,
     turn_id: Option<&'a str>,
+    call_id: Option<&'a str>,
+    namespace: Option<&'a str>,
+    name: Option<&'a str>,
+    #[serde(borrow)]
+    arguments: Option<&'a serde_json::value::RawValue>,
     parent_thread_id: Option<&'a str>,
     subagent_history_start_ordinal: Option<u64>,
     source: Option<serde_json::Value>,
+}
+
+impl CodexPayload<'_> {
+    fn sleep_window(&self) -> Option<Duration> {
+        if (self.kind, self.namespace, self.name) != (Some("function_call"), Some("clock"), Some("sleep")) {
+            return None;
+        }
+        // Arguments are JSON encoded inside a string. Decode only clock.sleep,
+        // so unrelated tools can carry large or differently shaped arguments.
+        #[derive(Deserialize)]
+        struct Sleep { duration_ms: u64 }
+        let args: String = serde_json::from_str(self.arguments?.get()).ok()?;
+        let Sleep { duration_ms } = serde_json::from_str(&args).ok()?;
+        (duration_ms > 0).then(|| (Duration::from_millis(duration_ms) + CODEX_WAKE_BUFFER).min(CODEX_SLEEP_LIMIT))
+    }
 }
 
 #[derive(Deserialize)]
@@ -246,6 +303,7 @@ pub(super) struct Transcript {
     id: Option<String>,
     parent: Option<String>,
     codex_history_start: Option<u64>,
+    codex_calls: HashMap<String, CodexCall>,
     // Older tasks can keep a planner reply open, but their output cannot
     // renew a later turn that is waiting for input or approval.
     pending_tasks: HashMap<String, bool>,
@@ -280,15 +338,16 @@ impl QoderFailure {
     }
 }
 
+fn row_time(timestamp: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
+    timestamp?.as_str()?.parse().ok()
+}
+
 impl Transcript {
     fn boundary(&self, timestamp: Option<&serde_json::Value>, turn: Option<&str>) -> Boundary {
-        let written = timestamp
-            .and_then(|ts| ts.as_str())
-            .and_then(|ts| ts.parse::<DateTime<Utc>>().ok());
         // A cold read, replacement or truncation gives no ordering for undated rows.
         // An append first observed on a later scan comes after the previous scan.
         Boundary {
-            after: written.or(self.scanned_at),
+            after: row_time(timestamp).or(self.scanned_at),
             turn: turn.map(str::to_owned),
         }
     }
@@ -299,6 +358,61 @@ impl Transcript {
 
     pub fn active(&self) -> bool {
         !matches!(self.activity, Activity::Finished | Activity::MetadataOnly)
+    }
+
+    pub fn codex_call_pending(&self, now: SystemTime, hook: Option<&HookState>, allow_ordinary: bool) -> bool {
+        self.activity == Activity::Working && self.codex_calls.values().any(|call| match call {
+            CodexCall::Tool(start) => allow_ordinary
+                && now.duration_since(*start).is_ok_and(|age| age <= CODEX_CALL_WINDOW),
+            CodexCall::Sleep(wait) => wait.pending(now) && !hook.is_some_and(|h| wait.replaced_by(h)),
+        })
+    }
+
+    pub fn needs_codex_boundary(&self, now: SystemTime, hook: &HookState) -> bool {
+        // A partial last line may be the very call this hook interrupted.
+        if self.offset < self.size { return true; }
+        if !hook.active && self.supersedes(hook) { return false; }
+        self.codex_calls.values().any(|call| {
+            let CodexCall::Sleep(wait) = call else { return false };
+            wait.pending(now) && (!hook.active || wait.replaced_by(hook))
+        })
+    }
+
+    fn observe_codex_response(&mut self, payload: CodexPayload<'_>, timestamp: Option<&serde_json::Value>,
+                              undated: &mut HashSet<String>) {
+        let current = self.start.as_ref().and_then(|b| b.turn.as_deref());
+        if self.activity == Activity::Finished
+            || matches!((current, payload.turn_id), (Some(a), Some(b)) if a != b) {
+            return;
+        }
+        let id = payload.call_id.filter(|id| !id.trim().is_empty());
+        match payload.kind {
+            Some("function_call" | "custom_tool_call") => {
+                self.activity = Activity::Working;
+                let Some(id) = id else { return };
+                // A scheduled wake needs an explicit timestamp.
+                let Some(start) = row_time(timestamp).map(SystemTime::from) else {
+                    undated.insert(id.to_owned());
+                    return;
+                };
+                self.codex_calls.entry(id.to_owned()).or_insert_with(|| match payload.sleep_window() {
+                    Some(window) => CodexCall::Sleep(CodexWait {
+                        start, window, turn: current.or(payload.turn_id).map(str::to_owned),
+                    }),
+                    None => CodexCall::Tool(start),
+                });
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                if let Some(id) = id {
+                    undated.remove(id);
+                    self.codex_calls.remove(id);
+                }
+            }
+            _ => {
+                undated.clear();
+                if payload.kind == Some("message") { self.activity = Activity::Working; }
+            }
+        }
     }
 
     pub fn owns_output(&self, task: &str) -> bool {
@@ -447,6 +561,14 @@ impl Transcript {
 
     pub fn supersedes(&self, hook: &HookState) -> bool {
         if !hook.active {
+            // A dated wait in a different turn can prove ordering even if
+            // task_started was undated on a cold read.
+            if hook.tool == "codex" && self.codex_calls.values().any(|call| {
+                matches!(call, CodexCall::Sleep(wait) if wait.different_turn(hook)
+                    && wait.start > hook.observed_at.into() && Some(wait.start) <= self.scanned_at.map(Into::into))
+            }) {
+                return true;
+            }
             if !hook.qoder_turn_stop && hook.qoder_failure_at == Some(hook.observed_at)
                 && self.continued_after_qoder_failure(hook) {
                 return true;
@@ -539,7 +661,8 @@ impl Transcript {
         }
     }
 
-    fn observe(&mut self, format: Format, line: &[u8], sidechain_owner: Option<&str>) -> serde_json::Result<()> {
+    fn observe(&mut self, format: Format, line: &[u8], sidechain_owner: Option<&str>,
+               undated: &mut HashSet<String>) -> serde_json::Result<()> {
         match format {
             Format::WorkBuddy => {
                 let row: BuddyRow = serde_json::from_slice(line)?;
@@ -586,6 +709,9 @@ impl Transcript {
             }
             Format::Codex => {
                 let row: CodexRecord = serde_json::from_slice(line)?;
+                if row.kind != "response_item" || row.payload.is_none() || row.timestamp.is_some() {
+                    undated.clear();
+                }
                 // A paginated fork can contain copied parent turns before the
                 // first ordinal assigned to the child's own history.
                 if self.codex_history_start.is_some_and(|start| row.ordinal.is_none_or(|n| n < start)) {
@@ -620,15 +746,11 @@ impl Transcript {
                     }
                     "event_msg" => match payload.kind {
                         Some("task_started" | "turn_started" | "user_message") => {
-                            let turn = payload.turn_id.or_else(|| {
-                                if payload.kind == Some("user_message")
-                                    && self.activity == Activity::Working
-                                {
-                                    self.start.as_ref().and_then(|start| start.turn.as_deref())
-                                } else {
-                                    None
-                                }
-                            });
+                            // Steering can append a user message while the same tool is running.
+                            let current = self.start.as_ref().and_then(|b| b.turn.as_deref());
+                            let steering = payload.kind == Some("user_message") && self.activity == Activity::Working;
+                            let turn = payload.turn_id.or(if steering { current } else { None });
+                            if !steering || turn != current { self.codex_calls.clear(); }
                             self.start = Some(self.boundary(row.timestamp.as_ref(), turn));
                             self.end = None;
                             self.other_turn_end = None;
@@ -637,6 +759,7 @@ impl Transcript {
                         Some("task_complete" | "turn_complete" | "turn_aborted") => {
                             let current = self.start.as_ref().and_then(|b| b.turn.as_deref());
                             if !matches!((current, payload.turn_id), (Some(a), Some(b)) if a != b) {
+                                self.codex_calls.clear();
                                 self.activity = Activity::Finished;
                                 self.end =
                                     Some(self.boundary(
@@ -650,15 +773,7 @@ impl Transcript {
                         }
                         _ => {}
                     },
-                    "response_item"
-                        if matches!(self.activity, Activity::Unknown | Activity::MetadataOnly)
-                            && matches!(
-                                payload.kind,
-                                Some("message" | "function_call" | "custom_tool_call")
-                            ) =>
-                    {
-                        self.activity = Activity::Working;
-                    }
+                    "response_item" => self.observe_codex_response(payload, row.timestamp.as_ref(), undated),
                     _ => {}
                 }
             }
@@ -864,16 +979,23 @@ impl Transcript {
         file.seek(SeekFrom::Start(self.offset))?;
         let mut reader = BufReader::new(file.take(size - self.offset));
         let mut line = Vec::new();
+        // Only the trailing batch of undated tools can use this write's mtime.
+        // Match parallel results before committing the still-open calls.
+        let mut undated = HashSet::new();
         loop {
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
             if n == 0 {
                 break;
             }
-            if self.observe(format, &line, sidechain_owner).is_err() && !line.ends_with(b"\n") {
-                break; // Finish the partial record on the next append.
+            if self.observe(format, &line, sidechain_owner, &mut undated).is_err() {
+                undated.clear();
+                if !line.ends_with(b"\n") { break; } // Finish the partial record on the next append.
             }
             self.offset += n as u64;
+        }
+        for id in undated {
+            self.codex_calls.entry(id).or_insert(CodexCall::Tool(modified));
         }
         self.inode = meta.ino();
         if matches!(format, Format::Claude | Format::Qoder | Format::WorkBuddy)
@@ -1033,7 +1155,7 @@ impl Transcripts {
                 ancestor.id = Some(id.clone());
             }
             for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-                let _ = ancestor.observe(format, &line, None);
+                let _ = ancestor.observe(format, &line, None, &mut HashSet::new());
                 // Codex puts its identity in the first row. Antigravity can emit
                 // SDK metadata before its first message (the launch envelope).
                 if format == Format::Codex
@@ -1077,7 +1199,7 @@ mod qoder_tests {
     use serde_json::{Value, json};
 
     fn append(log: &mut Transcript, row: Value, worker: Option<&str>) {
-        log.observe(Format::Qoder, row.to_string().as_bytes(), worker).unwrap();
+        log.observe(Format::Qoder, row.to_string().as_bytes(), worker, &mut HashSet::new()).unwrap();
     }
 
     fn call(name: &str, id: &str) -> Value {
@@ -1096,7 +1218,7 @@ mod qoder_tests {
     fn notify(log: &mut Transcript, text: &str) {
         let row = json!({"type":"user","isMeta":true,"sessionId":"chat","origin":{"kind":"task-notification"},
             "message":{"role":"user","content":text}});
-        log.observe(Format::Qoder, row.to_string().as_bytes(), None).unwrap();
+        log.observe(Format::Qoder, row.to_string().as_bytes(), None, &mut HashSet::new()).unwrap();
     }
 
     #[test]
@@ -1122,7 +1244,7 @@ mod qoder_tests {
             json!({"type":"result","sessionId":"chat"}),
             json!({"type":"user","sessionId":"chat","message":{"content":[{"type":"tool_result","tool_use_id":"late"}]}}),
         ] {
-            log.observe(Format::Qoder, row.to_string().as_bytes(), None).unwrap();
+            log.observe(Format::Qoder, row.to_string().as_bytes(), None, &mut HashSet::new()).unwrap();
         }
         assert!(!log.active());
     }

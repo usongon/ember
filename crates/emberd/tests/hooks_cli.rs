@@ -473,6 +473,204 @@ fn doctor_keeps_the_background_services_warning_for_other_codex_profiles() {
     }
 }
 
+fn codex_sleep(f: &Home, id: Option<&str>, start: chrono::DateTime<Utc>) -> emberd::config::FileRule {
+    let path = f.0.join(".codex/sessions/rollout-chat.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let meta = json!({"type":"session_meta","payload":{"id":"chat"}});
+    let turn = json!({"type":"event_msg","timestamp":start,"payload":{"type":"turn_started","turn_id":id}});
+    let timer = json!({"type":"response_item","timestamp":start,"payload":{
+        "type":"function_call","namespace":"clock","name":"sleep","call_id":"c",
+        "arguments":r#"{"duration_ms":2400000}"#}});
+    fs::write(&path, format!("{meta}\n{turn}\n{timer}\n")).unwrap();
+    fs::File::open(&path).unwrap().set_modified(start.into()).unwrap();
+    emberd::config::FileRule { glob: path.display().to_string(), freshness_window_secs: 180 }
+}
+
+fn old_sleep(f: &Home) -> emberd::config::FileRule {
+    codex_sleep(f, Some("t"), Utc::now() - Duration::minutes(20))
+}
+
+fn codex_on_battery(f: &Home, rule: &emberd::config::FileRule, at: chrono::DateTime<Utc>) -> bool {
+    let mut files = emberd::evidence::file::FileSource::new(vec![rule.clone()]);
+    let events = emberd::hooks::read_for_activity(&f.runtime(), at, 900, &[], |stop| {
+        files.pending_background_stop(at, stop)
+    });
+    files.evaluate_with_cutoff(at, &events, Some(at - Duration::minutes(5))).working
+}
+
+#[test]
+fn codex_interrupt_survives_missing_or_partial_rollout_on_restart() {
+    for missing in [true, false] {
+        let f = Home::new();
+        let rule = old_sleep(&f);
+        let log = &rule.glob;
+        let bytes = fs::read(log).unwrap();
+        let time = fs::metadata(log).unwrap().modified().unwrap();
+        f.event("codex", json!({"hook_event_name":"Interrupt","session_id":"chat","turn_id":"t"}));
+        f.cli(&["integrate", "codex", "--remove"]);
+        if missing {
+            fs::remove_file(log).unwrap();
+        } else {
+            fs::write(log, &bytes[..bytes.len()-7]).unwrap();
+            fs::File::open(log).unwrap().set_modified(time).unwrap();
+        }
+        assert!(!codex_on_battery(&f, &rule, Utc::now()));
+        fs::write(log, bytes).unwrap();
+        fs::File::open(log).unwrap().set_modified(time).unwrap();
+        assert!(!codex_on_battery(&f, &rule, Utc::now()), "cancelled wait revived, missing={missing}");
+    }
+}
+
+#[test]
+fn codex_dated_wait_in_a_new_turn_supersedes_an_interrupt_even_without_a_start_timestamp() {
+    let f = Home::new();
+    let rule = old_sleep(&f);
+    f.event("codex", json!({"hook_event_name":"Interrupt","session_id":"chat","turn_id":"t"}));
+    let start = Utc::now() + Duration::minutes(1);
+    let mut file = fs::OpenOptions::new().append(true).open(&rule.glob).unwrap();
+    writeln!(file, "{}", json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"u"}})).unwrap();
+    writeln!(file, "{}", json!({"type":"response_item","timestamp":start,"payload":{
+        "type":"function_call","namespace":"clock","name":"sleep","call_id":"d",
+        "arguments":r#"{"duration_ms":2400000}"#}})).unwrap();
+    file.set_modified(start.into()).unwrap();
+    assert!(codex_on_battery(&f, &rule, start + Duration::minutes(10)));
+    f.cli(&["integrate", "codex", "--remove"]);
+    assert!(codex_on_battery(&f, &rule, start + Duration::minutes(20)));
+}
+
+#[test]
+fn codex_only_a_prompt_replaces_a_wait_when_either_turn_id_is_missing() {
+    for (rollout, prompt) in [(Some("t"), None), (None, Some("new")), (None, None)] {
+        let f = Home::new();
+        let rule = codex_sleep(&f, rollout, Utc::now() - Duration::minutes(20));
+        let event = |name| f.event("codex", json!({"hook_event_name":name,"session_id":"chat","turn_id":prompt}));
+        let later = |minutes| codex_on_battery(&f, &rule, Utc::now() + Duration::minutes(minutes));
+        f.event("codex", json!({"hook_event_name":"PostToolUse","session_id":"chat","turn_id":"t"}));
+        assert!(later(10), "a heartbeat alone cannot replace a wait");
+        f.event("codex", json!({"hook_event_name":"Interrupt","session_id":"chat","turn_id":"t"}));
+        event("UserPromptSubmit");
+        event("PostToolUse");
+        assert!(!later(10) && !later(16), "rollout={rollout:?}, prompt={prompt:?}");
+    }
+}
+
+#[test]
+fn codex_reconnect_accepts_new_turn_events_without_reopening_the_old_turn() {
+    for name in ["PostToolUse", "Interrupt"] {
+        let f = Home::new();
+        let event = |name, turn| f.event("codex", json!({"hook_event_name":name,"session_id":"chat","turn_id":turn}));
+        f.cli(&["integrate", "codex"]);
+        event("Interrupt", "old");
+        f.cli(&["integrate", "codex", "--remove"]);
+        f.cli(&["integrate", "codex"]);
+        event("PostToolUse", "old");
+        assert!(read_valid(&f.runtime(), Utc::now(), 900).is_empty());
+        let rule = codex_sleep(&f, Some("new"), Utc::now());
+        event(name, "new");
+        assert_eq!(f.state("codex").active, name == "PostToolUse");
+        assert_eq!(codex_on_battery(&f, &rule, Utc::now() + Duration::minutes(10)), name == "PostToolUse");
+    }
+}
+
+#[test]
+fn codex_progress_after_reconnect_respects_the_prior_interrupt_without_a_rollout_turn_id() {
+    let f = Home::new();
+    let rule = codex_sleep(&f, None, Utc::now() - Duration::minutes(20));
+    f.event("codex", json!({"hook_event_name":"Interrupt","session_id":"chat","turn_id":"t"}));
+    f.cli(&["integrate", "codex", "--remove"]);
+    f.cli(&["integrate", "codex"]);
+    f.event("codex", json!({"hook_event_name":"PostToolUse","session_id":"chat","turn_id":"u"}));
+    assert!(f.state("codex").active);
+    for minutes in [10, 16] {
+        assert!(!codex_on_battery(&f, &rule, Utc::now() + Duration::minutes(minutes)));
+    }
+}
+
+#[test]
+fn codex_expired_prompt_is_only_a_boundary_for_the_next_hook_writer() {
+    let f = Home::new();
+    let rule = old_sleep(&f);
+    fs::remove_file(&rule.glob).unwrap();
+    f.event("codex", json!({"hook_event_name":"UserPromptSubmit","session_id":"chat","turn_id":"t"}));
+    assert!(!codex_on_battery(&f, &rule, Utc::now() + Duration::minutes(16)));
+    f.event("codex", json!({"hook_event_name":"PostToolUse","session_id":"chat","turn_id":"u"}));
+    assert_eq!(f.state("codex").turn_id.as_deref(), Some("u"));
+}
+
+#[test]
+fn expired_or_disconnected_codex_prompt_only_blocks_waits_from_older_turns() {
+    use emberd::{evidence::file::FileSource, hooks};
+    let f = Home::new();
+    let rule = old_sleep(&f);
+    for disconnect in [false, true] {
+        for (turn, waiting) in [("t", true), ("new", false)] {
+            f.event("codex", json!({"hook_event_name":"UserPromptSubmit","session_id":"chat","turn_id":turn}));
+            let at = if disconnect {
+                f.cli(&["integrate", "codex", "--remove"]);
+                Utc::now()
+            } else {
+                Utc::now() + Duration::minutes(16)
+            };
+            assert!(read_valid(&f.runtime(), at, 900).is_empty());
+            for cutoff in [None, Some(at - Duration::minutes(5))] {
+                let mut files = FileSource::new(vec![rule.clone()]);
+                let events = hooks::read_for_activity(&f.runtime(), at, 900, &[], |e| files.pending_background_stop(at, e));
+                let report = files.evaluate_with_cutoff(at, &events, cutoff);
+                assert_eq!(report.working, waiting, "turn={turn}, disconnect={disconnect}");
+                assert_eq!(report.agents, if waiting { vec![("Codex".into(), 1)] } else { vec![] });
+                assert!(report.reasons.iter().all(|reason| reason.source == "file"));
+            }
+        }
+    }
+}
+
+#[test]
+fn disconnected_codex_stops_survive_housekeeping_only_until_the_timer_ends() {
+    use emberd::{config::Config, evidence::file::FileSource, hooks};
+
+    // Housekeeping resolves the preset from HOME. Isolate it from the developer's logs.
+    if std::env::var_os("EMBER_TIMER_CLEANUP_TEST").is_none() {
+        let home = Home::new();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "disconnected_codex_stops_survive_housekeeping_only_until_the_timer_ends"])
+            .env("HOME", &home.0).env("CODEX_HOME", home.0.join(".codex"))
+            .env("EMBER_TIMER_CLEANUP_TEST", "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let f = Home::new();
+    let mut rule = old_sleep(&f);
+    let sessions = f.0.join(".codex/sessions");
+    fs::write(sessions.join("ordinary.jsonl"), concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"ordinary\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n"
+    )).unwrap();
+    rule.glob = sessions.join("*.jsonl").display().to_string();
+    for id in ["chat", "ordinary"] {
+        f.event("codex", json!({"hook_event_name":"Interrupt","session_id":id,"turn_id":"t"}));
+    }
+    f.cli(&["integrate", "codex", "--remove"]);
+    let now = Utc::now();
+    let cfg = Config {
+        disabled_presets: vec!["codex".into()],
+        file_rules: vec![rule],
+        ..Config::default()
+    };
+    hooks::prune_disabled(&f.runtime(), &cfg, now);
+    let records = || fs::read_dir(f.runtime().join("hooks/codex")).unwrap().count();
+    assert_eq!(records(), 1, "housekeeping must retain only the interrupted timer");
+    for (minutes, pending) in [(0, true), (16, true), (21, false)] {
+        let at = now + Duration::minutes(minutes);
+        let cutoff = Some(at - Duration::minutes(5));
+        let mut files = FileSource::new(cfg.file_rules.clone());
+        assert_eq!(files.evaluate_with_cutoff(at, &[], cutoff).working, pending);
+        let stops = hooks::read_for_activity(&f.runtime(), at, 900, &[], |stop| files.pending_background_stop(at, stop));
+        assert_eq!(stops.len(), usize::from(pending));
+        assert!(!files.evaluate_with_cutoff(at, &stops, cutoff).working);
+    }
+    assert_eq!(records(), 0, "the timer deadline releases its stop");
+}
+
 #[test]
 fn housekeeping_prunes_disabled_sessions_but_keeps_live_task_guards() {
     if std::env::var_os("EMBER_HOOK_CLEANUP_TEST").is_none() {

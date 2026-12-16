@@ -24,6 +24,14 @@ pub struct HookState {
     pub active: bool,
     pub observed_at: DateTime<Utc>,
     pub turn_id: Option<String>,
+    /// A prompt or prior interruption separates anonymous waits. A heartbeat
+    /// carries that boundary forward without advancing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_boundary_at: Option<DateTime<Utc>>,
+    /// An expired or disconnected Codex hook can invalidate a timer. It
+    /// cannot provide evidence of activity or appear in diagnostics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guard_only: bool,
     /// Qoder's ordinary Stop ends the parent turn while dispatched agents can continue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub qoder_turn_stop: bool,
@@ -36,6 +44,15 @@ pub struct HookState {
 }
 
 impl HookState {
+    fn can_guard_codex_timer(&self) -> bool {
+        self.tool == "codex" && (!self.active || self.turn_id.is_some() || self.codex_boundary_at.is_some())
+    }
+
+    /// An old prompt distinguishes turns without ending the newer one.
+    pub(crate) fn codex_turn_boundary(&self) -> bool {
+        self.tool == "codex" && self.guard_only && self.active
+    }
+
     pub(crate) fn last_qoder_hard_stop(&self) -> Option<DateTime<Utc>> {
         // Pre-upgrade inactive observations don't distinguish ordinary and hard stops.
         self.qoder_hard_stop_at.or_else(|| {
@@ -49,8 +66,7 @@ impl HookState {
 struct Record {
     #[serde(flatten)]
     state: HookState,
-    // Hooks timestamp their invocation before taking the lock. Keep the turn's
-    // start so an overlapping event can be reconciled with the right turn.
+    // First observation for lock ordering, even when the prompt hook was missed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_started_at: Option<DateTime<Utc>>,
     // An ordinary Stop can arrive before the Start that distinguishes it from a hard end.
@@ -208,6 +224,14 @@ fn read_state(path: &Path) -> Option<Record> {
     serde_json::from_reader(file.take(4096)).ok()
 }
 
+fn observation(tool: &str, path: &Path) -> Option<Record> {
+    if path.extension()? != "json" { return None; }
+    let record = read_state(path)?;
+    let state = &record.state;
+    (state.tool == tool && valid_id(&state.session_id)
+        && path.file_name()? == filename(&state.session_id).as_str()).then_some(record)
+}
+
 // Qoder callbacks for one session carry no turn ID and can finish reading
 // stdin in a different order. Merge each boundary by its observation time.
 // A tool heartbeat alone never reopens a completed turn.
@@ -251,10 +275,13 @@ fn merge_qoder(next: &mut Record, prior: &Record, event: Event) {
     }
 }
 
-fn apply(runtime: &Path, event: Event, state: HookState) -> io::Result<bool> {
+fn apply(runtime: &Path, event: Event, mut state: HookState) -> io::Result<bool> {
     let dir = tool_dir(runtime, &state.tool, true)?;
     let _lock = lock(&dir)?;
     let path = dir.join(filename(&state.session_id));
+    if state.tool == "codex" && event == Event::Start {
+        state.codex_boundary_at = Some(state.observed_at);
+    }
     let mut next = Record {
         turn_started_at: (state.turn_id.is_some() || (state.tool == "qoder" && event == Event::Start))
             .then_some(state.observed_at),
@@ -278,22 +305,33 @@ fn apply(runtime: &Path, event: Event, state: HookState) -> io::Result<bool> {
             if earliest > state.observed_at {
                 return Ok(false);
             }
-            if different_turn && !matches!(event, Event::Start | Event::EndSession) {
-                return Ok(false);
+            if different_turn {
+                // A detached guard only owns its cancelled turn. After reconnection
+                // the first hook of a newer turn may already be a result or a stop.
+                if !prior.guard_only && !matches!(event, Event::Start | Event::EndSession) {
+                    return Ok(false);
+                }
+            } else {
+                // A late tool result cannot reopen a turn that ended explicitly.
+                if !prior.active && event == Event::Progress { return Ok(false); }
+                if state.turn_id.is_none() && event != Event::Start {
+                    state.turn_id.clone_from(&prior.turn_id);
+                }
+                if state.turn_id.is_some() {
+                    next.turn_started_at = record.turn_started_at.or(next.turn_started_at);
+                }
             }
-            // A late tool result cannot reopen a turn that ended explicitly.
-            if !prior.active && event == Event::Progress {
-                return Ok(false);
-            }
-            if state.turn_id.is_none() && event != Event::Start {
-                state.turn_id.clone_from(&prior.turn_id);
-            }
-            if !different_turn && state.turn_id.is_some() {
-                next.turn_started_at = record.turn_started_at.or(next.turn_started_at);
+            if state.tool == "codex" && event == Event::Progress {
+                state.codex_boundary_at = if prior.active { prior.codex_boundary_at } else { Some(prior.observed_at) };
             }
         }
     }
-    // Writers sharing this per-tool temporary name hold the directory lock.
+    write_record(&dir, &path, &next)?;
+    Ok(true)
+}
+
+// Writers sharing this per-tool temporary name hold the directory lock.
+fn write_record(dir: &Path, path: &Path, record: &Record) -> io::Result<()> {
     let tmp = dir.join("pending.tmp");
     // Discard a temp file left by an interrupted write without following links.
     match fs::remove_file(&tmp) {
@@ -305,9 +343,8 @@ fn apply(runtime: &Path, event: Event, state: HookState) -> io::Result<bool> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(&serde_json::to_vec(&next)?)?;
-    fs::rename(tmp, path)?;
-    Ok(true)
+    file.write_all(&serde_json::to_vec(record)?)?;
+    fs::rename(tmp, path)
 }
 
 fn fresh(state: &HookState, now: DateTime<Utc>, ttl_secs: u32) -> bool {
@@ -321,8 +358,8 @@ pub fn read_valid(runtime: &Path, now: DateTime<Utc>, ttl_secs: u32) -> Vec<Hook
     read_records(runtime, now, ttl_secs, |_| true, None::<fn(&HookState) -> bool>)
 }
 
-/// Only the activity evaluator can determine whether an expired Stop still
-/// guards a task whose output could otherwise renew its old turn.
+/// Keep expired or disconnected observations only while native work could
+/// otherwise reactivate an old turn.
 pub fn read_for_activity(
     runtime: &Path,
     now: DateTime<Utc>,
@@ -334,7 +371,7 @@ pub fn read_for_activity(
 }
 
 /// Disabled tools can still send hooks. Reap expired records off the activity
-/// path, preserving a terminal observation only while it guards native work.
+/// path, preserving the same turn boundaries as the activity evaluator.
 pub fn prune_disabled(runtime: &Path, cfg: &crate::config::Config, now: DateTime<Utc>) {
     let mut rules = crate::presets::builtin_file_rules(&[], cfg.preset_freshness_secs);
     rules.extend(cfg.file_rules.iter().cloned());
@@ -367,38 +404,39 @@ fn read_records(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.extension().is_some_and(|ext| ext == "json") {
-                continue;
-            }
-            let Some(record) = read_state(&path) else {
-                continue;
-            };
+            let Some(mut record) = observation(tool, &path) else { continue };
             let state = &record.state;
-            if state.tool != tool
-                || !valid_id(&state.session_id)
-                || entry.file_name() != filename(&state.session_id).as_str()
-            {
-                continue;
-            }
-            if fresh(state, now, ttl_secs) {
+            if state.guard_only && retain_stop.is_none() { continue; }
+            // Defer pruning if this sample predates a concurrent hook.
+            if fresh(state, now, ttl_secs) && (!state.guard_only || state.observed_at > now) {
                 states.push(record.state);
                 continue;
             }
-            // Only the activity evaluator prunes expired records. Status and doctor are read-only.
+            // Only activity checks and housekeeping prune records. Diagnostics are read-only.
             let Some(retain_stop) = retain_stop.as_mut() else { continue };
             let mut guard = state.clone();
+            if guard.can_guard_codex_timer() {
+                guard.guard_only = true;
+            }
             if tool == "qoder" && guard.active && let Some(at) = guard.qoder_hard_stop_at.max(guard.qoder_failure_at) {
                 // Keep any boundary still guarding child work after a callback expires.
                 guard.active = false;
                 guard.observed_at = at;
             }
-            if matches!(tool, "antigravity" | "qoder") && !guard.active && guard.observed_at <= now && retain_stop(&guard) {
+            let keep = (!guard.active || guard.codex_turn_boundary())
+                && guard.observed_at <= now && retain_stop(&guard);
+            if keep {
+                let newly_detached = guard.guard_only && !state.guard_only;
                 states.push(guard);
-                continue;
+                if !newly_detached { continue; }
             }
-            if let Ok(_lock) = lock(&dir) {
-                // Atomic writers may have refreshed the same path since the scan.
-                if read_state(&path).as_ref() == Some(&record) {
+            // A later hook writer must see the same boundary as the daemon.
+            // Recheck under lock in case a new event arrived during the scan.
+            if let Ok(_lock) = lock(&dir) && read_state(&path).as_ref() == Some(&record) {
+                if keep {
+                    record.state.guard_only = true;
+                    let _ = write_record(&dir, &path, &record);
+                } else {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -407,23 +445,26 @@ fn read_records(
     states
 }
 
+/// Disconnect immediately. Leave Codex timer checks to the daemon so we
+/// never scan transcripts under the hook directory lock.
 pub fn clear_tool(runtime: &Path, tool: &str) -> io::Result<()> {
     let dir = match tool_dir(runtime, tool, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
     let _lock = lock(&dir)?;
+    let tmp = dir.join("pending.tmp");
+    if fs::symlink_metadata(&tmp).is_ok_and(|meta| meta.is_file()) {
+        fs::remove_file(tmp)?;
+    }
     for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let observation = read_state(&path).is_some_and(|record| {
-            let state = record.state;
-            state.tool == tool
-                && valid_id(&state.session_id)
-                && entry.file_name() == filename(&state.session_id).as_str()
-        });
-        if entry.file_type()?.is_file() && (observation || entry.file_name() == "pending.tmp") {
+        let path = entry?.path();
+        let Some(mut record) = observation(tool, &path) else { continue };
+        if !record.state.can_guard_codex_timer() {
             fs::remove_file(path)?;
+        } else if !record.state.guard_only {
+            record.state.guard_only = true;
+            write_record(&dir, &path, &record)?;
         }
     }
     Ok(())
@@ -464,6 +505,7 @@ fn consume(
         return (output, false);
     }
     let state = HookState {
+        codex_boundary_at: None, guard_only: false,
         tool: tool.to_owned(),
         session_id: id,
         active: !matches!(event, Event::QoderTurnStop | Event::QoderFailure | Event::EndTurn | Event::EndSession),
@@ -610,6 +652,41 @@ mod tests {
     }
 
     #[test]
+    fn expired_codex_stop_cannot_restart_an_interrupted_clock_sleep() {
+        use crate::config::FileRule;
+        use crate::evidence::file::FileSource;
+        use serde_json::json;
+
+        let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = runtime.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let start = Utc::now() - chrono::Duration::minutes(20);
+        let now = Utc::now();
+        let path = dir.join("rollout-chat.jsonl");
+        let meta = json!({"type":"session_meta","payload":{"id":"chat"}});
+        let turn = json!({"type":"event_msg","timestamp":start,"payload":{"type":"turn_started","turn_id":"t"}});
+        let wait = json!({"type":"response_item","timestamp":start,"payload":{
+            "type":"function_call","namespace":"clock","name":"sleep","call_id":"c",
+            "arguments":r#"{"duration_ms":1800000}"#}});
+        fs::write(&path, format!("{meta}\n{turn}\n{wait}\n")).unwrap();
+        File::open(&path).unwrap().set_modified(start.into()).unwrap();
+        let tick = |now| {
+            let mut files = FileSource::new(vec![FileRule {
+                glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180,
+            }]);
+            let events = read_for_activity(&runtime, now, 900, &[], |s| files.pending_background_stop(now, s));
+            (events.len(), files.evaluate_with_events(now, &events).working)
+        };
+        let interrupt = json!({"hook_event_name":"Interrupt","session_id":"chat","turn_id":"t"});
+        assert_eq!(tick(now), (0, true));
+        assert!(consume("codex", Some(&runtime), interrupt.to_string().as_bytes(), start + chrono::Duration::seconds(10)).1);
+        assert_eq!(tick(now), (1, false));
+        assert_eq!(tick(now), (1, false), "a daemon restart must preserve the interruption");
+        assert_eq!(tick(now + chrono::Duration::minutes(11)), (0, false));
+        fs::remove_dir_all(runtime).unwrap();
+    }
+
+    #[test]
     fn expired_stop_guards_its_background_turn_across_diagnostic_reads_and_restarts() {
         use crate::config::FileRule;
         use crate::evidence::file::FileSource;
@@ -618,7 +695,7 @@ mod tests {
         let runtime = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let now = Utc::now();
         let cutoff = now - chrono::Duration::minutes(5);
-        let stop = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "antigravity".into(), session_id: "chat".into(),
+        let stop = HookState { codex_boundary_at: None, guard_only: false, qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "antigravity".into(), session_id: "chat".into(),
             active: false, observed_at: now - chrono::Duration::minutes(17), turn_id: None};
         apply(&runtime, Event::EndTurn, stop.clone()).unwrap();
         assert!(read_valid(&runtime, now, 900).is_empty());
@@ -666,6 +743,7 @@ mod tests {
         let runtime = std::env::temp_dir().join(format!("ember-overlap-{}", uuid::Uuid::new_v4()));
         let now = Utc::now();
         let state = |turn: &str, secs: i64, active| HookState {
+            codex_boundary_at: None, guard_only: false,
             qoder_turn_stop: false,
             qoder_hard_stop_at: None,
             qoder_failure_at: None,
@@ -699,7 +777,7 @@ mod tests {
         assert!(!apply(&runtime, Event::Start, state("old", 0, true)).unwrap());
         assert_eq!(
             read_valid(&runtime, now + chrono::Duration::seconds(5), 0),
-            [state("new", 3, true)]
+            [HookState { codex_boundary_at: Some(start.observed_at), ..state("new", 3, true) }]
         );
         fs::remove_dir_all(runtime).unwrap();
     }

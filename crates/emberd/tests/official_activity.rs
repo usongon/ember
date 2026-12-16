@@ -265,6 +265,65 @@ fn antigravity_file_and_official_hooks_share_identity_and_stop_ends_active_prote
 }
 
 #[test]
+fn codex_clock_sleep_survives_daemon_start_without_a_live_hook() {
+    let mut f = Fixture::new();
+    let start = chrono::Utc::now() - chrono::Duration::seconds(960);
+    let path = f.log(".codex/sessions/rollout-wait.jsonl", &[
+        json!({"type":"session_meta","payload":{"id":"wait"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+        json!({"type":"response_item","timestamp":start,"payload":{
+            "type":"function_call","namespace":"clock","name":"sleep","call_id":"timer",
+            "arguments":r#"{"duration_ms":1200000}"#}}),
+    ]);
+    let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+    log.set_modified(start.into()).unwrap();
+    f.start();
+    f.expect("Codex", 1, false);
+    writeln!(log, "{}", json!({"type":"response_item","payload":{
+        "type":"function_call_output","call_id":"timer","output":"interrupted"}})).unwrap();
+    log.set_modified((start + chrono::Duration::seconds(1)).into()).unwrap();
+    f.expect("Codex", 0, false);
+}
+
+#[test]
+fn removing_codex_after_interrupt_does_not_restart_a_sleep_on_daemon_restart() {
+    let mut f = Fixture::new();
+    f.run(&["integrate", "codex"]);
+    let start = chrono::Utc::now() - chrono::Duration::minutes(20);
+    let timer = f.log(".codex/sessions/rollout-wait.jsonl", &[
+        json!({"type":"session_meta","payload":{"id":"wait"}}),
+        json!({"type":"event_msg","timestamp":start,"payload":{"type":"task_started","turn_id":"t"}}),
+        json!({"type":"response_item","timestamp":start,"payload":{
+            "type":"function_call","namespace":"clock","name":"sleep","call_id":"timer",
+            "arguments":r#"{"duration_ms":2400000}"#}}),
+    ]);
+    set_age(&timer, 1200);
+    f.start();
+    f.expect("Codex", 1, false);
+    f.hook("codex", json!({"hook_event_name":"Interrupt","session_id":"wait","turn_id":"t"}));
+    f.expect("Codex", 0, true);
+    let mut daemon = f.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    fs::remove_file(f.home.join("Library/Application Support/ember/ember.sock")).unwrap();
+
+    f.hook("codex", json!({"hook_event_name":"UserPromptSubmit","session_id":"hook-only"}));
+    for _ in 0..2 {
+        f.run(&["integrate", "codex", "--remove"]);
+        let status: Value = serde_json::from_slice(&f.run(&["integrate", "status", "--json"]).stdout).unwrap();
+        assert_eq!(status["codex"]["installed"], false);
+        assert_eq!(status["codex"]["last_event_at"], Value::Null);
+    }
+    // A second chat proves the restarted daemon finished its first file scan.
+    f.log(".codex/sessions/rollout-new.jsonl", &[
+        json!({"type":"session_meta","payload":{"id":"new"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started"}}),
+    ]);
+    f.start();
+    f.expect("Codex", 1, false);
+}
+
+#[test]
 fn qoder_and_codex_hooks_cancel_live_file_sessions_and_preserve_manual_leases() {
     let mut f = Fixture::new();
     f.start();

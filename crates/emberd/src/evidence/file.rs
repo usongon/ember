@@ -4,12 +4,12 @@ use crate::evidence::{EvidenceSource, SourceReport};
 use crate::hooks::HookState;
 use super::qoder_tree::{QoderTrees, qoder_agent_progress, qoder_pending_stop, qoder_worker_path};
 use super::history::{FileIndex, History, Rule, WorkingFiles};
-use super::transcript::{Format, Transcripts};
+use super::transcript::{CODEX_SLEEP_LIMIT, Format, Transcript, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// 最小 glob 匹配：`*` 匹配非分隔符任意串，`**` 匹配含分隔符任意串。
 // shortcut: 手写 glob 避免 regex/glob 依赖, 复杂 pattern（? []）不支持, 需要时加 glob crate
@@ -151,10 +151,8 @@ impl FileSource {
     pub fn pending_background_stop(&mut self, now: DateTime<Utc>, stop: &HookState) -> bool {
         self.transcripts.track_qoder_failure(stop);
         let index = self.history.read();
-        self.history.rules.iter().zip(index.iter()).any(|(rule, files)| {
-            stop_rule_applies(rule, stop) && (self.history.revision().is_none()
-                || rule_needs_stop(&mut self.transcripts, rule, files, stop, now))
-        })
+        let sources = self.history.rules.iter().zip(index.iter());
+        needs_stop(&mut self.transcripts, sources, self.history.revision().is_some(), stop, now)
     }
 
     pub fn reset_sleep_check(&mut self) { self.history.reset_sleep_check(); }
@@ -200,25 +198,55 @@ fn agent_label(path: &str) -> &'static str {
 }
 
 fn stop_rule_applies(rule: &Rule, stop: &HookState) -> bool {
-    !stop.active && match stop.tool.as_str() {
+    if stop.active && !stop.codex_turn_boundary() { return false; }
+    match stop.tool.as_str() {
         "qoder" => rule.lookup_sessions,
         "antigravity" => super::background::is_antigravity_primary(rule),
+        "codex" => rule.format == Some(Format::Codex),
         _ => false,
     }
 }
 
-fn rule_needs_stop(transcripts: &mut Transcripts, rule: &Rule, files: &FileIndex,
-                   stop: &HookState, now: DateTime<Utc>) -> bool {
-    if !files.complete { return true; }
-    if rule.lookup_sessions {
-        return qoder_pending_stop(transcripts, rule, files, stop, now).unwrap_or(true);
+fn needs_stop<'a>(transcripts: &mut Transcripts, sources: impl Iterator<Item = (&'a Rule, &'a FileIndex)>,
+                  ready: bool, stop: &HookState, now: DateTime<Utc>) -> bool {
+    let mut sources = sources.filter(|(rule, _)| stop_rule_applies(rule, stop));
+    if stop.tool == "codex" {
+        return codex_needs_stop(transcripts, sources.map(|(_, files)| files), ready, stop, now);
     }
-    let path = rule.base.join(&stop.session_id).join(".system_generated/logs/transcript.jsonl");
-    files.metadata(&path).is_some_and(|meta| {
-        transcripts.inspect(Format::Antigravity, &path, meta, now).is_none_or(|log| {
-            log.id() == Some(stop.session_id.as_str()) && log.has_current_tasks() && !log.supersedes(stop)
+    sources.any(|(rule, files)| {
+        if !ready || !files.complete { return true; }
+        if rule.lookup_sessions {
+            return qoder_pending_stop(transcripts, rule, files, stop, now).unwrap_or(true);
+        }
+        let path = rule.base.join(&stop.session_id).join(".system_generated/logs/transcript.jsonl");
+        files.metadata(&path).is_some_and(|meta| {
+            transcripts.inspect(Format::Antigravity, &path, meta, now).is_none_or(|log| {
+                log.id() == Some(stop.session_id.as_str()) && log.has_current_tasks() && !log.supersedes(stop)
+            })
         })
     })
+}
+
+fn codex_needs_stop<'a>(transcripts: &mut Transcripts, indexes: impl Iterator<Item = &'a FileIndex>,
+                        ready: bool, stop: &HookState, now: DateTime<Utc>) -> bool {
+    let at = SystemTime::from(now);
+    if at.duration_since(stop.observed_at.into()).is_ok_and(|age| age > CODEX_SLEEP_LIMIT) {
+        return false;
+    }
+    // A file may disappear during rotation. Only a complete, matching
+    // rollout can confirm early cleanup, even with several search roots.
+    let mut matched = false;
+    for files in indexes {
+        if !ready || !files.complete { return true; }
+        for (path, meta, _) in files.fresh(at, CODEX_SLEEP_LIMIT) {
+            if !path.extension().is_some_and(|ext| ext == "jsonl") { continue; }
+            let Some(log) = transcripts.inspect(Format::Codex, path, meta, now) else { continue };
+            if log.id() != Some(stop.session_id.as_str()) { continue; }
+            matched = true;
+            if log.needs_codex_boundary(at, stop) { return true; }
+        }
+    }
+    !matched
 }
 
 /// During housekeeping, scan each disabled preset's primary paths at most once.
@@ -233,12 +261,45 @@ pub(crate) fn disabled_stop_lookup(rules: &[FileRule], first: &HookState, now: D
         let files = rule.scan();
         Some((rule, files))
     }).collect();
-    move |stop| indexed.iter().any(|(rule, files)| rule_needs_stop(&mut transcripts, rule, files, stop, now))
+    move |stop| needs_stop(&mut transcripts, indexed.iter().map(|(r, f)| (r, f)), true, stop, now)
 }
 
 impl EvidenceSource for FileSource {
     fn evaluate(&mut self, now: DateTime<Utc>) -> SourceReport {
         self.evaluate_with_events(now, &[])
+    }
+}
+
+struct ActivityWindow<'a> {
+    now: SystemTime,
+    cutoff: Option<SystemTime>,
+    closed_battery: bool,
+    // Expired prompt observations can invalidate older waits but contribute
+    // no activity themselves, even if the index was incomplete at hook read.
+    codex_boundaries: BTreeMap<&'a str, &'a HookState>,
+}
+
+impl ActivityWindow<'_> {
+    fn search_since(&self, rule: &Rule, hook_window: Option<Duration>) -> Option<SystemTime> {
+        // Look back far enough to recover outstanding timers after a restart.
+        let extra = match rule.format {
+            Some(Format::Codex) => CODEX_SLEEP_LIMIT,
+            _ => hook_window.unwrap_or_default(),
+        };
+        self.now.checked_sub(rule.window.max(extra))
+    }
+
+    fn freshness(&self, rule: &Rule, mtime: SystemTime, log: Option<&Transcript>,
+                 hook: Option<&HookState>) -> (bool, bool) {
+        if let Some(log) = log.filter(|_| rule.format == Some(Format::Codex)) {
+            let boundary = hook.or_else(|| self.codex_boundaries.get(log.id()?).copied());
+            // Only scheduled waits qualify for the closed-battery exception.
+            let ordinary = !self.closed_battery && self.cutoff.is_none();
+            if log.codex_call_pending(self.now, boundary, ordinary) { return (true, true); }
+        }
+        let fresh = !self.now.duration_since(mtime).is_ok_and(|age| age > rule.window);
+        let progress = self.cutoff.is_none_or(|cutoff| mtime >= cutoff);
+        (fresh, progress)
     }
 }
 
@@ -248,21 +309,30 @@ impl FileSource {
     }
 
     pub fn evaluate_with_cutoff(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>) -> SourceReport {
-        self.evaluate_sample(now, events, progress_since, || now)
+        self.evaluate_sample(now, events, progress_since, progress_since.is_some(), || now)
     }
 
     /// Preserve the tick's TTL/cutoff while admitting real writes that arrived
     /// during the daemon's power, process and file metadata reads.
-    pub fn evaluate_live_with_cutoff(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>) -> SourceReport {
-        self.evaluate_sample(now, events, progress_since, Utc::now)
+    pub fn evaluate_live_with_cutoff(&mut self, now: DateTime<Utc>, events: &[HookState],
+                                     progress_since: Option<DateTime<Utc>>, closed_battery: bool) -> SourceReport {
+        self.evaluate_sample(now, events, progress_since, closed_battery, Utc::now)
     }
 
     fn evaluate_sample(&mut self, now: DateTime<Utc>, events: &[HookState], progress_since: Option<DateTime<Utc>>,
-                       sample_end: impl FnOnce() -> DateTime<Utc>) -> SourceReport {
+                       closed_battery: bool, sample_end: impl FnOnce() -> DateTime<Utc>) -> SourceReport {
         self.transcripts.track_qoder_failures(events);
         // Resolve evidence per conversation before counting chats or deciding to release sleep.
+        let mut window = ActivityWindow {
+            now: now.into(), cutoff: progress_since.map(Into::into), closed_battery,
+            codex_boundaries: BTreeMap::new(),
+        };
         let mut event_by_session = BTreeMap::new();
         for event in events {
+            if event.codex_turn_boundary() {
+                window.codex_boundaries.insert(event.session_id.as_str(), event);
+                continue;
+            }
             let label = match event.tool.as_str() {
                 "antigravity" => "Antigravity",
                 "codex" => "Codex",
@@ -275,7 +345,6 @@ impl FileSource {
             event_by_session.get(&(name.as_str(), id.as_str())).is_some_and(|event| event.observed_at == *observed)
         });
         let mut ended = BTreeSet::new();
-        let now_sys: SystemTime = now.into();
         let stale_hook_labels: BTreeSet<_> = event_by_session.iter().filter_map(|(&(label, _), event)| {
             (event.active && progress_since.is_some_and(|since| event.observed_at < since)).then_some(label)
         }).collect();
@@ -290,7 +359,7 @@ impl FileSource {
         let mut working = false;
         let cached = self.history.read();
         let index = self.history.for_evaluation(&cached, &self.working_files, &mut self.unpublished_files,
-            now_sys, progress_since.map(Into::into));
+            window.now, window.cutoff);
         let observed_at = sample_end();
         let mut working_files = WorkingFiles::new();
         let revision = self.history.revision();
@@ -307,7 +376,7 @@ impl FileSource {
             let hook_window = progress_since.filter(|_| indexed_rule.output_for.is_some()
                 && stale_hook_labels.contains(agent_label(&rule.base.to_string_lossy())))
                 .and_then(|since| (now - since).to_std().ok());
-            let window = hook_window.map_or(rule.window, |w| w.max(rule.window));
+            let since = window.search_since(rule, hook_window);
             if let Some(i) = indexed_rule.output_for.filter(|_| rule.format == Some(Format::Qoder)) {
                 let mut sample = super::qoder_shell::ShellSample {
                     known: self.transcripts.known_qoder_owners(), reverse_failed: false, history: &self.history, rule, primary: &index[i], outputs: files,
@@ -315,7 +384,7 @@ impl FileSource {
                     recent: &mut recent, now: observed_at, cutoff: progress_since,
                 };
                 let recovery = self.shell_recovery.entry(rule_index).or_default();
-                let shells = sample.collect(recovery, now_sys.checked_sub(window), revision);
+                let shells = sample.collect(recovery, since, revision);
                 fresh_qoder_output |= shells.uses_receipts;
                 if shells.unreadable {
                     self.evaluated_revision = None;
@@ -339,7 +408,7 @@ impl FileSource {
                 }
                 continue;
             }
-            for (evidence, evidence_meta, mtime) in files.fresh(now_sys.checked_sub(window), observed_at.into()) {
+            for (evidence, evidence_meta, mtime) in files.fresh(since, observed_at.into()) {
                 let (f, meta, output_task) = if let Some(i) = indexed_rule.output_for {
                     if evidence_meta.len() == 0 { continue; }
                     let Some((primary, task)) = super::background::primary_for(rule, evidence) else { continue };
@@ -348,15 +417,15 @@ impl FileSource {
                 } else {
                     (evidence, evidence_meta, None)
                 };
-                let mut has_progress = progress_since.is_none_or(|cutoff| mtime >= SystemTime::from(cutoff));
+                let mut progress_at = mtime;
                 let name = agent_label(&f.display().to_string()).to_string();
                 let worker_root = qoder_projects.filter(|base| qoder_worker_path(base, f));
                 let mut session_id = None;
                 if let Some(base) = worker_root {
                     match qoder_agent_progress(&mut qoder_trees[rule_index], &mut self.transcripts, base, files, f, &event_by_session, observed_at, &mut recent) {
                         Ok(Some((id, at))) => {
-                            if at > observed_at || now_sys.duration_since(at.into()).is_ok_and(|age| age > rule.window) { continue; }
-                            has_progress &= progress_since.is_none_or(|cutoff| at >= cutoff);
+                            if at > observed_at { continue; }
+                            progress_at = mtime.min(at.into());
                             session_id = Some(id);
                         }
                         Ok(None) => continue,
@@ -385,10 +454,15 @@ impl FileSource {
                 if output_task.is_some() && !output_progress { continue; }
                 let session = session_id.unwrap_or_else(|| f.to_string_lossy().into_owned());
                 let key = (name, session);
+                let hook = event_by_session.get(&(key.0.as_str(), key.1.as_str())).copied();
+                let (fresh, has_progress) = window.freshness(rule, progress_at, parsed, hook);
+                // Stale companion output can still renew a current hook. An
+                // expired primary outside its own window cannot override one.
+                if !fresh && !output_progress { continue; }
                 let mut remember_file = || {
                     working_files.insert((rule_index, evidence.clone()), output_task.map(|_| f.clone()));
                 };
-                if worker_root.is_none() && let Some(event) = event_by_session.get(&(key.0.as_str(), key.1.as_str())) {
+                if worker_root.is_none() && let Some(event) = hook {
                     if let Some(log) = parsed {
                         if log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
                         if !self.superseded.contains_key(&key) {
@@ -403,8 +477,7 @@ impl FileSource {
                         continue;
                     }
                 }
-                if (!output_progress && parsed.is_some_and(|log| !log.active()))
-                    || now_sys.duration_since(mtime).is_ok_and(|age| age > rule.window) { continue; }
+                if !fresh || (!output_progress && parsed.is_some_and(|log| !log.active())) { continue; }
                 if !has_progress {
                     self.cutoff_excluded |= self.previous_sessions.contains(&key);
                     continue;
@@ -460,7 +533,7 @@ impl FileSource {
             let parents = |format, tool| {
                 let stale = self.history.rules.iter().zip(index.iter())
                     .filter(move |(rule, _)| rule.output_for.is_none() && rule.format == Some(format))
-                    .flat_map(|(rule, files)| files.older(now_sys, rule.window));
+                    .flat_map(|(rule, files)| files.older(window.now, rule.window));
                 self.transcripts.parents(format, stale, active_ids(tool))
             };
             let codex_parents = parents(Format::Codex, "Codex");
@@ -515,7 +588,7 @@ mod tests {
         let cutoff = now - chrono::Duration::seconds(30);
         let old = cutoff - chrono::Duration::seconds(1);
         let fresh = cutoff + chrono::Duration::seconds(1);
-        let mut hook = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "qoder".into(), session_id: "a".into(), active: true, turn_id: None, observed_at: old };
+        let mut hook = HookState { codex_boundary_at: None, guard_only: false, qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "qoder".into(), session_id: "a".into(), active: true, turn_id: None, observed_at: old };
         let tick = |source: &mut FileSource, hook: &HookState| source.evaluate_with_cutoff(now, std::slice::from_ref(hook), Some(cutoff));
         assert!(!tick(&mut source, &hook).working, "expired hook alone");
         let write = |id, time: DateTime<Utc>| {
@@ -565,7 +638,7 @@ mod tests {
                 fs::rename(replacement, &primary).unwrap();
             };
             write_primary(&[&prompt, &launch]);
-            let hook = HookState { qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "antigravity".into(), session_id: "chat".into(), active: true,
+            let hook = HookState { codex_boundary_at: None, guard_only: false, qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None, tool: "antigravity".into(), session_id: "chat".into(), active: true,
                 turn_id: None, observed_at: now - chrono::Duration::minutes(6) };
             let mut source = FileSource::new(vec![rule.clone()]);
             let tick = |src: &mut FileSource, events: &[HookState]| src.evaluate_with_cutoff(now, events, Some(cutoff));
@@ -661,6 +734,304 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn codex_rollout() -> (PathBuf, FileRule, std::fs::File) {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".codex/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rule = FileRule { glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180 };
+        let mut log = std::fs::File::create(dir.join("chat.jsonl")).unwrap();
+        writeln!(log, r#"{{"type":"session_meta","payload":{{"id":"chat"}}}}"#).unwrap();
+        (root, rule, log)
+    }
+
+    fn codex_hook(turn: &str, observed_at: DateTime<Utc>) -> HookState {
+        HookState {
+            tool: "codex".into(), session_id: "chat".into(), turn_id: Some(turn.into()),
+            active: true, observed_at, codex_boundary_at: None, guard_only: false, qoder_turn_stop: false,
+            qoder_hard_stop_at: None, qoder_failure_at: None,
+        }
+    }
+
+    #[test]
+    fn codex_wait_cannot_renew_a_newer_hook_only_turn() {
+        use serde_json::json;
+        use std::io::Write;
+        let (root, rule, mut log) = codex_rollout();
+        let now = Utc::now();
+        let ago = |minutes| now - chrono::Duration::minutes(minutes);
+        writeln!(log, "{}", json!({"type":"event_msg","timestamp":ago(21),
+            "payload":{"type":"task_started","turn_id":"a"}})).unwrap();
+        writeln!(log, "{}", json!({"type":"response_item","timestamp":ago(20),"payload":{
+            "type":"function_call","namespace":"clock","name":"sleep","call_id":"wait",
+            "arguments":r#"{"duration_ms":1800000}"#}})).unwrap();
+        log.set_modified(ago(20).into()).unwrap();
+        let mut source = FileSource::new(vec![rule]);
+        let mut tick = |turn, age| source.evaluate_live_with_cutoff(
+            now, &[codex_hook(turn, ago(age))], Some(ago(5)), true).working;
+        assert!(tick("a", 10), "later heartbeat in the same turn");
+        assert!(tick("previous", 22), "rollout advanced past the hook");
+        assert!(tick("b", 1), "new turn has its own fresh hook");
+        assert!(!tick("b", 10), "a silent new turn has no timer of its own");
+        assert!(source.cutoff_excluded_active());
+        let later = now + chrono::Duration::minutes(6);
+        let expired = |turn| HookState { guard_only: true, ..codex_hook(turn, ago(10)) };
+        assert!(!source.pending_background_stop(later, &expired("a")));
+        assert!(source.evaluate_with_events(later, &[expired("a")]).working, "same turn still waiting");
+        assert!(source.pending_background_stop(later, &expired("b")));
+        assert!(!source.evaluate_with_events(later, &[expired("b")]).working,
+            "hook expiry cannot revive the old timer");
+        writeln!(log, "{}", json!({"type":"event_msg","timestamp":ago(9),
+            "payload":{"type":"turn_aborted","turn_id":"b"}})).unwrap();
+        log.set_modified(ago(9).into()).unwrap();
+        assert!(source.pending_background_stop(later, &expired("b")),
+            "ending b does not make a current again");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_undated_parallel_calls_share_the_tail_write_until_their_own_results() {
+        use serde_json::json;
+        use std::io::Write;
+        let (root, rule, mut log) = codex_rollout();
+        let now = Utc::now();
+        let item = |kind, id| json!({"type":"response_item","payload":{"type":kind,"call_id":id}});
+        for row in [item("function_call", "a"), item("custom_tool_call", "b"), item("function_call_output", "a")] {
+            writeln!(log, "{row}").unwrap();
+        }
+        let modified = now - chrono::Duration::minutes(4);
+        log.set_modified(modified.into()).unwrap();
+        let mut source = FileSource::new(vec![rule]);
+        assert!(source.evaluate(now).working);
+        assert!(!source.evaluate_with_cutoff(now, &[], Some(now - chrono::Duration::minutes(5))).working);
+        writeln!(log, "{}", item("custom_tool_call_output", "b")).unwrap();
+        log.set_modified(modified.into()).unwrap();
+        assert!(!source.evaluate(now).working);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_undated_call_does_not_inherit_later_metadata_on_restart() {
+        use std::io::Write;
+        let (root, rule, mut log) = codex_rollout();
+        let mut source = FileSource::new(vec![rule.clone()]);
+        let now = Utc::now();
+        let start = now - chrono::Duration::minutes(20);
+        writeln!(log, r#"{{"type":"response_item","payload":{{"type":"function_call","call_id":"x"}}}}"#).unwrap();
+        log.set_modified(start.into()).unwrap();
+        assert!(source.evaluate(start + chrono::Duration::minutes(4)).working);
+        writeln!(log, r#"{{"type":"event_msg","payload":{{"type":"token_count"}}}}"#).unwrap();
+        log.set_modified((now - chrono::Duration::minutes(4)).into()).unwrap();
+        assert!(!source.evaluate(now).working);
+        assert!(!FileSource::new(vec![rule]).evaluate(now).working);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_interrupt_survives_a_transient_rollout_read_error_within_the_timer_limit() {
+        let (root, rule, log) = codex_rollout();
+        let now = Utc::now();
+        log.set_modified((now - chrono::Duration::minutes(20)).into()).unwrap();
+        let stop = HookState { active: false, ..codex_hook("a", now - chrono::Duration::minutes(18)) };
+        let mut keep = disabled_stop_lookup(&[rule], &stop, now);
+        let path = root.join(".codex/sessions/chat.jsonl");
+        let moved = root.join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(keep(&stop), "rollout disappeared between indexing and open");
+        assert!(!keep(&HookState { observed_at: now - chrono::Duration::minutes(61), ..stop.clone() }));
+        std::fs::rename(moved, path).unwrap();
+        assert!(!keep(&stop), "a readable rollout confirms no pending wait");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_silent_call_expires_from_launch_even_when_metadata_is_appended() {
+        use serde_json::json;
+        use std::fs;
+        use std::io::Write;
+
+        let (root, rule, mut log) = codex_rollout();
+        let launch = Utc::now() - chrono::Duration::minutes(15);
+        let at = |secs| launch + chrono::Duration::seconds(secs);
+        writeln!(log, "{}", json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}})).unwrap();
+        writeln!(log, "{}", json!({"type":"response_item","timestamp":launch,
+            "payload":{"type":"custom_tool_call","name":"exec","call_id":"one"}})).unwrap();
+        log.set_modified(launch.into()).unwrap();
+
+        let mut source = FileSource::new(vec![rule.clone()]);
+        assert_eq!(source.evaluate(at(240)).agents, [("Codex".into(), 1)]);
+        assert!(!FileSource::new(vec![rule.clone()]).evaluate(at(700)).working);
+        for cutoff in [at(60), at(-60)] {
+            assert!(!source.evaluate_with_cutoff(at(240), &[], Some(cutoff)).working);
+        }
+        let mut hook = codex_hook("t", at(1));
+        let report = source.evaluate_with_events(at(240), std::slice::from_ref(&hook));
+        assert_eq!(report.reasons[0].source, "hook");
+        hook.active = false;
+        let stopped = source.evaluate_with_events(at(240), std::slice::from_ref(&hook));
+        assert!(!stopped.working && stopped.explicit_end);
+
+        writeln!(log, "{}", json!({"type":"event_msg","timestamp":at(400),"payload":{"type":"token_count"}})).unwrap();
+        log.set_modified(at(400).into()).unwrap();
+        assert!(source.evaluate(at(600)).working);
+        assert!(!source.evaluate(at(601)).working);
+        assert!(!FileSource::new(vec![rule.clone()]).evaluate(at(601)).working);
+
+        // Searching farther back for calls must not pull an expired terminal
+        // record into reconciliation with an otherwise valid hook.
+        writeln!(log, "{}", json!({"type":"event_msg","timestamp":at(405),
+            "payload":{"type":"turn_complete","turn_id":"t"}})).unwrap();
+        log.set_modified(at(405).into()).unwrap();
+        hook.active = true;
+        assert!(FileSource::new(vec![rule]).evaluate_with_events(at(601), &[hook]).working);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_clock_sleep_covers_only_its_session_until_the_scheduled_return() {
+        use serde_json::json;
+        use std::io::Write;
+
+        let (root, rule, mut log) = codex_rollout();
+        let start = Utc::now() - chrono::Duration::hours(2);
+        let at = |secs| start + chrono::Duration::seconds(secs);
+        let call = |duration_ms: u64| json!({"type":"response_item","timestamp":start,"payload":{
+            "type":"function_call","namespace":"clock","name":"sleep","call_id":"wait",
+            "arguments":json!({"duration_ms":duration_ms}).to_string()}});
+        writeln!(log, "{}", call(663_000)).unwrap();
+        log.set_modified(start.into()).unwrap();
+        let hook = HookState {
+            tool: "codex".into(), session_id: "chat".into(), turn_id: None, active: true,
+            observed_at: start, codex_boundary_at: None, guard_only: false, qoder_turn_stop: false, qoder_hard_stop_at: None, qoder_failure_at: None,
+        };
+        let other = HookState { session_id: "other".into(), ..hook.clone() };
+        let mut source = FileSource::new(vec![rule.clone()]);
+        let battery = |src: &mut FileSource, secs: i64, events: &[HookState]| {
+            src.evaluate_live_with_cutoff(at(secs), events, Some(at(secs - 300)), true)
+        };
+        assert!(source.evaluate(at(650)).working, "past the ordinary tool window");
+        let report = battery(&mut source, 660, &[hook.clone(), other]);
+        assert_eq!(report.agents, [("Codex".into(), 1)]);
+        assert_eq!(report.reasons[0].task, "chat");
+        assert!(!source.cutoff_excluded_active());
+        assert!(battery(&mut FileSource::new(vec![rule.clone()]), 663, &[]).working);
+        assert!(source.evaluate_live_with_cutoff(at(670), &[], None, true).working);
+        let stopped = HookState { active: false, observed_at: at(671), ..hook.clone() };
+        assert!(!battery(&mut source, 672, &[stopped]).working);
+
+        // A later write is neither a new timer nor a reason to restart this countdown.
+        writeln!(log, "{}", json!({"type":"event_msg","payload":{"type":"token_count"}})).unwrap();
+        log.set_modified(at(400).into()).unwrap();
+        assert!(battery(&mut source, 692, &[]).working);
+        assert!(!battery(&mut source, 694, &[hook]).working);
+        assert!(!source.evaluate(at(694)).working);
+
+        // A short wait doesn't inherit the 10-minute fallback for ordinary tools.
+        writeln!(log, "{}", json!({"type":"event_msg","payload":{"type":"turn_started"}})).unwrap();
+        writeln!(log, "{}", call(210_000)).unwrap();
+        log.set_modified(start.into()).unwrap();
+        let mut short = FileSource::new(vec![rule.clone()]);
+        assert!(short.evaluate(at(239)).working);
+        assert!(!short.evaluate(at(241)).working);
+
+        writeln!(log, "{}", json!({"type":"event_msg","payload":{"type":"turn_started"}})).unwrap();
+        writeln!(log, "{}", call(u64::MAX)).unwrap();
+        log.set_modified(at(400).into()).unwrap();
+        assert!(battery(&mut FileSource::new(vec![rule]), 3_599, &[]).working);
+        assert!(!source.evaluate(at(3_601)).working);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_clock_sleep_requires_an_unanswered_timed_call_in_the_current_turn() {
+        use serde_json::json;
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".codex/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = std::fs::File::create(dir.join("chat.jsonl")).unwrap();
+        let mut source = FileSource::new(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180,
+        }]);
+        let now = Utc::now();
+        let start = now - chrono::Duration::seconds(650);
+        let event = |kind, turn| json!({"type":"event_msg","payload":{"type":kind,"turn_id":turn}});
+        let call = json!({"type":"response_item","timestamp":start,"payload":{"type":"function_call",
+            "namespace":"clock","name":"sleep","call_id":"one","arguments":r#"{"duration_ms":663000}"#}});
+        let output = |id| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id}});
+        let mut append = |row, working| {
+            writeln!(log, "{row}").unwrap();
+            log.set_modified(start.into()).unwrap();
+            let report = source.evaluate_with_cutoff(now, &[], Some(now - chrono::Duration::seconds(300)));
+            assert_eq!(report.working, working, "{row}");
+        };
+        append(event("task_started", "current"), false);
+        append(call.clone(), true);
+        append(output("other"), true);
+        append(event("turn_aborted", "old"), true);
+        append(output("one"), false);
+        for end in ["task_complete", "turn_complete", "turn_aborted"] {
+            append(event("turn_started", "current"), false);
+            append(call.clone(), true);
+            append(event(end, "current"), false);
+            append(call.clone(), false);
+        }
+        for (field, value) in [
+            ("namespace", "other"), ("name", "exec"), ("type", "custom_tool_call"), ("call_id", ""),
+            ("arguments", "bad JSON"), ("arguments", r#"{"duration_ms":-1}"#),
+            ("arguments", r#"{"duration_ms":"663000"}"#),
+        ] {
+            let mut invalid = call.clone();
+            invalid["payload"][field] = json!(value);
+            append(event("task_started", "current"), false);
+            append(invalid, false);
+        }
+        append(event("turn_started", "next"), false);
+        let mut undated = call;
+        undated["timestamp"] = json!(null);
+        append(undated, false);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_only_unanswered_calls_in_the_current_turn_extend_the_file_window() {
+        use serde_json::json;
+        use std::fs;
+        use std::io::Write;
+
+        let (root, rule, mut log) = codex_rollout();
+        let now = Utc::now();
+        let mut source = FileSource::new(vec![rule]);
+        let event = |kind, turn| json!({"type":"event_msg","payload":{"type":kind,"turn_id":turn}});
+        let item = |kind, id| json!({"type":"response_item","payload":{"type":kind,"call_id":id}});
+        let mut append = |row, working| {
+            writeln!(log, "{row}").unwrap();
+            log.set_modified((now - chrono::Duration::seconds(240)).into()).unwrap();
+            assert_eq!(source.evaluate(now).working, working, "{row}");
+        };
+        append(event("task_started", "a"), false);
+        append(item("custom_tool_call", ""), false);
+        append(json!({"type":"response_item","payload":{"type":"function_call","turn_id":"old","call_id":"old"}}), false);
+        append(item("function_call", "1"), true);
+        append(item("custom_tool_call", "2"), true);
+        append(item("function_call_output", "1"), true);
+        append(event("user_message", "a"), true);
+        append(event("turn_aborted", "other"), true);
+        append(item("custom_tool_call_output", "2"), false);
+        append(item("function_call", "3"), true);
+        append(event("turn_started", "b"), false);
+        append(item("function_call", "4"), true);
+        append(event("task_started", "c"), false);
+        for end in ["task_complete", "turn_complete", "turn_aborted"] {
+            append(event("task_started", "current"), false);
+            append(item("custom_tool_call", "5"), true);
+            append(event(end, "current"), false);
+            append(item("function_call", "late"), false);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn later_codex_turn_and_native_abort_supersede_only_the_matching_hook() {
         use std::fs;
@@ -675,7 +1046,7 @@ mod tests {
         }]);
         let now = Utc::now() + chrono::Duration::seconds(1);
         let mut hook = HookState {
-            qoder_turn_stop: false,
+            codex_boundary_at: None, guard_only: false, qoder_turn_stop: false,
             qoder_hard_stop_at: None,
             qoder_failure_at: None,
             tool: "codex".into(),
@@ -736,7 +1107,7 @@ mod tests {
         }]);
         let now = Utc::now() + chrono::Duration::seconds(1);
         let mut hook = HookState {
-            qoder_turn_stop: false,
+            codex_boundary_at: None, guard_only: false, qoder_turn_stop: false,
             qoder_hard_stop_at: None,
             qoder_failure_at: None,
             tool: "qoder".into(),
@@ -800,7 +1171,7 @@ mod tests {
         }]);
         let now = Utc::now() + chrono::Duration::seconds(1);
         let mut hook = HookState {
-            qoder_turn_stop: false,
+            codex_boundary_at: None, guard_only: false, qoder_turn_stop: false,
             qoder_hard_stop_at: None,
             qoder_failure_at: None,
             tool: "antigravity".into(),
@@ -853,7 +1224,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let now = Utc::now() + chrono::Duration::seconds(1);
         let hook = HookState {
-            qoder_turn_stop: false,
+            codex_boundary_at: None, guard_only: false, qoder_turn_stop: false,
             qoder_hard_stop_at: None,
             qoder_failure_at: None,
             tool: "qoder".into(),
@@ -1105,7 +1476,7 @@ mod tests {
         fs::write(&parent, format!("{parent_header}\n{}\n", turn("task_started", "p", started))).unwrap();
         fs::File::open(parent).unwrap().set_modified(started.into()).unwrap();
         let stop = HookState {
-            qoder_turn_stop: false,
+            codex_boundary_at: None, guard_only: false, qoder_turn_stop: false,
             qoder_hard_stop_at: None,
             qoder_failure_at: None,
             tool: "codex".into(), session_id: "parent".into(), turn_id: Some("p".into()),

@@ -946,6 +946,33 @@ mod tests {
     }
 
     #[test]
+    fn watcher_recovers_a_silent_codex_call_and_observes_its_return_on_an_open_fd() {
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let mut file = fs::File::create(dir.join("chat.jsonl")).unwrap();
+        let now = Utc::now();
+        let old = now - chrono::Duration::seconds(240);
+        writeln!(file, "{}", serde_json::json!({"type":"session_meta","payload":{"id":"chat"}})).unwrap();
+        writeln!(file, "{}", serde_json::json!({"type":"event_msg","payload":{"type":"task_started"}})).unwrap();
+        writeln!(file, "{}", serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"one"}})).unwrap();
+        file.set_modified(old.into()).unwrap();
+        let mut src = FileSource::watching(vec![FileRule {
+            glob: format!("{}/**/*.jsonl", dir.display()), freshness_window_secs: 180,
+        }]);
+        until(|| { src.evaluate(now); src.ready() });
+        assert!(!src.evaluate_live_with_cutoff(now, &[], None, true).working,
+            "disabling the extra battery stall cutoff still leaves the normal log TTL in force");
+        assert!(src.evaluate_live_with_cutoff(now, &[], None, false).working);
+        writeln!(file, "{}", serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"one"}})).unwrap();
+        file.set_modified(old.into()).unwrap();
+        assert!(!src.evaluate_live_with_cutoff(now, &[], None, false).working);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn watcher_keeps_seeing_progress_on_one_fd_across_freshness_window() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -1013,6 +1040,9 @@ mod tests {
                 r#"{"type":"response_item","payload":{"type":"function_call_output"}}"#
             };
             writeln!(file, "{record}").unwrap();
+            // The simulated tick below is relative to the original sample.
+            // Starting the watcher can take longer than those two seconds.
+            file.set_modified(now.into()).unwrap();
             file.sync_data().unwrap();
             let tick = now + chrono::Duration::seconds(2);
             let since = cutoff.then_some(now - chrono::Duration::seconds(1));
@@ -1083,7 +1113,7 @@ mod tests {
                 fd.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
             }
             assert!(fd.metadata().unwrap().modified().unwrap() > SystemTime::from(tick) + Duration::from_micros(1));
-            assert_eq!(src.evaluate_live_with_cutoff(tick, &[], None).working, !future);
+            assert_eq!(src.evaluate_live_with_cutoff(tick, &[], None, false).working, !future);
             fs::remove_dir_all(root).unwrap();
         }
     }
@@ -1266,7 +1296,12 @@ mod tests {
             !receive.recv_timeout(timeout).unwrap(),
             "initial publication"
         );
-        assert!(!src.evaluate(Utc::now()).working && src.ready());
+        // A second probe can already be in flight when the callback arrives.
+        // Check the activity on every evaluation and wait for a stable revision.
+        until(|| {
+            assert!(!src.evaluate(Utc::now()).working);
+            src.ready()
+        });
 
         fs::write(dir.join("activity.log"), "progress").unwrap();
         assert!(
@@ -1277,7 +1312,10 @@ mod tests {
             !src.ready(),
             "an earlier idle evaluation cannot authorize sleep"
         );
-        assert!(src.evaluate(Utc::now()).working && src.ready());
+        until(|| {
+            assert!(src.evaluate(Utc::now()).working);
+            src.ready()
+        });
 
         src.reset_sleep_check();
         assert!(!src.refresh_for_sleep());

@@ -28,7 +28,7 @@ impl Sources {
         let cutoff = closed_battery_cutoff(cfg, now, closed_battery);
         if refresh_process { self.process_report = None; }
         let process = self.process_report.get_or_insert_with(|| self.process.evaluate_rules(closed_battery));
-        vec![process.clone(), self.files.evaluate_live_with_cutoff(now, &events, cutoff),
+        vec![process.clone(), self.files.evaluate_live_with_cutoff(now, &events, cutoff, closed_battery),
              self.leases.evaluate_with_cutoff(now, cutoff)]
     }
 }
