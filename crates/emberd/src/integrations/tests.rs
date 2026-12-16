@@ -17,6 +17,17 @@ impl Home {
     fn run(&self, tool: &str, action: &str) -> Result<String, String> {
         configure_at(tool, action, &self.0, None, None)
     }
+
+    // Seed a build 12 profile independently of any Codex installed on the host.
+    fn install_shared(&self, tool: &str) {
+        if tool == "codex" {
+            let path = self.0.join(".codex/hooks.json");
+            let path = if path.is_symlink() { path.canonicalize().unwrap() } else { path };
+            super::shared::configure(&path, tool, super::CODEX, super::Action::Install, |_, _| {}).unwrap();
+        } else {
+            self.run(tool, "install").unwrap();
+        }
+    }
 }
 
 impl Drop for Home {
@@ -43,11 +54,11 @@ fn shared_config_preserves_other_hooks_and_settings_across_retries() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = r#"{"config":{"z": 12345678901234567890123456, "a": 1.0200}, "hooks":{"Stop":[{"hooks":[{"type":"command","command":"my-command"}]}],"PreToolUse":[{"matcher":"*","hooks":[]}]}}"#;
         fs::write(&path, original).unwrap();
-        home.run(tool, "install").unwrap();
+        home.install_shared(tool);
         let installed = fs::read_to_string(&path).unwrap();
         assert!(installed.contains(r#"{"z": 12345678901234567890123456, "a": 1.0200}"#));
         assert_eq!(read(&path)["hooks"]["Stop"].as_array().unwrap().len(), 2);
-        home.run(tool, "install").unwrap();
+        home.install_shared(tool);
         assert_eq!(fs::read_to_string(&path).unwrap(), installed);
         home.run(tool, "remove").unwrap();
         assert_eq!(
@@ -251,7 +262,7 @@ fn codex_default_and_explicit_home_use_native_keys_even_for_linked_dotfiles() {
     let target = f.0.join("user-hooks");
     fs::write(&target, "{}").unwrap();
     symlink(&target, root.join("hooks.json")).unwrap();
-    f.run("codex", "install").unwrap();
+    f.install_shared("codex");
     // Keep one registration to isolate the effect of its key. Diagnostics still report 1/5.
     let mut hooks = read(&target);
     hooks["hooks"].as_object_mut().unwrap().retain(|name, _| name == "Stop");
@@ -283,7 +294,7 @@ fn codex_snapshot_tracks_changes_without_waiting_for_the_configuration_writer() 
     fs::write(&hooks, "{malformed third-party hook").unwrap();
     assert!(check(60).is_none());
     fs::write(&hooks, "{}").unwrap();
-    f.run("codex", "install").unwrap();
+    f.install_shared("codex");
     let lock = fs::File::open(&root).unwrap();
     lock.lock().unwrap();
     let message = std::thread::scope(|scope| {

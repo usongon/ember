@@ -23,7 +23,7 @@ impl Fixture {
         let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("HOME", &self.home)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures:/usr/bin:/bin:/usr/sbin:/sbin"))
             .current_dir(&self.home);
         cmd
     }

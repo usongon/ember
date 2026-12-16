@@ -9,6 +9,9 @@ use std::process::{Command, Stdio};
 
 struct Home(PathBuf);
 
+#[path = "cases/codex_plugin.rs"]
+mod codex_plugin;
+
 impl Home {
     fn new() -> Self {
         Self(PathBuf::from("/tmp").join(format!("ember-hooks-{}", uuid::Uuid::new_v4().simple())))
@@ -29,6 +32,7 @@ impl Home {
     fn command(&self) -> Command {
         let mut cli = Command::new(env!("CARGO_BIN_EXE_ember"));
         cli.env("HOME", &self.0)
+            .env("PATH", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures:/usr/bin:/bin"))
             .env_remove("CODEX_HOME")
             .env_remove("QODER_CONFIG_DIR")
             .env_remove("EMBER_UI_LANGUAGE");
@@ -88,10 +92,13 @@ fn codex_diagnostics_follow_current_hook_positions_and_preserve_user_approvals()
     fs::write(&hooks, format!(r#"{{"hooks":{{"Stop":[{unrelated}]}}}}"#)).unwrap();
     let approval = format!("[hooks.state.\"{}:stop:0:0\"]\ntrusted_hash = \"sha256:unrelated\"\n", hooks.display());
     fs::write(&config, &approval).unwrap();
-    assert!(f.cli(&["integrate", "codex"]).contains("/hooks"));
+    let install = f.command().env("EMBER_TEST_LEGACY", "1")
+        .args(["integrate", "codex"]).output().unwrap();
+    assert!(install.status.success() && String::from_utf8_lossy(&install.stdout).contains("/hooks"));
     let status = || serde_json::from_str::<Value>(&f.cli(&["integrate", "status", "--json"])).unwrap()["codex"].clone();
     let missing = status();
     assert_eq!(missing["installed"], true);
+    assert_eq!(missing["update_available"], true);
     assert!(missing["warning"].as_str().is_some_and(|w| w.contains("Stop") && w.contains("/hooks")), "{missing}");
     assert!(f.cli(&["doctor"]).split_once("warnings:").unwrap().1.contains("/hooks"));
     assert_eq!(fs::read_to_string(&config).unwrap(), approval);

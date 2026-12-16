@@ -119,6 +119,13 @@ pub(super) fn configure(
                 }
                 registered(event, index);
             }
+            // Codex keys approvals by group index. Fill only holes before a
+            // surviving group; trailing Ember groups can disappear entirely.
+            if tool == "codex" && action == Action::Remove {
+                while kept.len() < index {
+                    kept.push(RawValue::from_string(r#"{"hooks":[]}"#.into())?);
+                }
+            }
             kept.push(group);
         }
         match (action, present) {

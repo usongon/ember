@@ -37,7 +37,7 @@ const MARKER: &str = "ember-lifecycle-v1";
 /// The caller can display these steps alongside the on-disk configuration status.
 pub fn guidance(tool: &str) -> &'static str {
     match tool {
-        "codex" => ui_language::text("Review Ember’s commands in Codex CLI /hooks or desktop Settings → Hooks.", "在 Codex CLI 输入 /hooks，或打开桌面端的设置 → Hooks，审阅 Ember 的命令。"),
+        "codex" => ui_language::text("Review and trust Ember’s commands in Codex CLI /hooks or desktop Settings → Hooks.", "在 Codex CLI 输入 /hooks，或打开桌面端设置 → Hooks，审阅并信任需要的 Ember 命令。"),
         "qoder" => {
             ui_language::text("Restart Qoder IDE or its JetBrains plugin. In Qoder CLI, check /hooks in a trusted working directory.", "使用 Qoder IDE 或 JetBrains 插件时，请重启编辑器。使用 Qoder CLI 时，请在受信任的工作目录输入 /hooks 查看。")
         }
@@ -64,14 +64,43 @@ fn parse_action(action: &str) -> Result<Action, String> {
     }
 }
 
+// Registration and completeness are different. A damaged installation may
+// still be ours to disconnect, while a same-named foreign source never is.
+enum Registration {
+    Absent,
+    Connected,
+    Legacy,
+    Duplicate,
+    Disabled,
+    Incomplete,
+    RemoveOnly,
+    Unavailable,
+}
+
 pub struct Status {
     pub found: usize,
     total: usize,
     path: PathBuf,
     pub warning: Option<String>,
+    registration: Registration,
 }
 
 impl Status {
+    pub fn actions(&self) -> &'static [&'static str] {
+        use Registration::*;
+        match self.registration {
+            Absent => &["connect"],
+            Legacy | Duplicate => &["update", "disconnect"],
+            Incomplete => &["repair", "disconnect"],
+            Connected | Disabled | RemoveOnly => &["disconnect"],
+            Unavailable => &[],
+        }
+    }
+
+    pub fn update_available(&self) -> bool {
+        matches!(self.registration, Registration::Legacy | Registration::Duplicate)
+    }
+
     pub fn installed(&self) -> bool {
         self.found == self.total
     }
@@ -98,8 +127,9 @@ fn env_dir(key: &str) -> Option<PathBuf> {
 }
 
 pub fn codex_hooks_path() -> Option<String> {
-    let root = env_dir("CODEX_HOME").or_else(|| env_dir("HOME").map(|home| home.join(".codex")))?;
-    std::path::absolute(root.join("hooks.json")).ok()?.into_os_string().into_string().ok()
+    let home = env_dir("HOME")?;
+    let profile = codex::Profile::new(&home, env_dir("CODEX_HOME").as_deref());
+    std::path::absolute(profile.hooks_path()).ok()?.into_os_string().into_string().ok()
 }
 
 fn from_env(tool: &str, action: Action) -> Result<Status, String> {
@@ -148,13 +178,10 @@ fn run(
     codex_home: Option<&Path>,
     qoder_dir: Option<&Path>,
 ) -> Result<Status, String> {
+    if tool == "codex" {
+        return codex::Profile::new(home, codex_home).configure(action);
+    }
     let (source, total) = match tool {
-        "codex" => (
-            codex_home
-                .map_or_else(|| home.join(".codex"), Path::to_owned)
-                .join("hooks.json"),
-            CODEX.len(),
-        ),
         "qoder" => (
             qoder_dir
                 .map_or_else(|| home.join(".qoder"), Path::to_owned)
@@ -164,55 +191,36 @@ fn run(
         "antigravity" => (home.join(".gemini/config/plugins/ember"), 2),
         _ => return Err(ui_language::message!("Unknown tool {tool}", "未知工具 {tool}")),
     };
-    let passive_codex = tool == "codex" && action == Action::Status;
-    let path = if !passive_codex && tool != "antigravity" && source.is_symlink() {
+    let path = if tool != "antigravity" && source.is_symlink() {
+        source.canonicalize().map_err(|e| format!("{}: {e}", source.display()))?
+    } else {
         source
-            .canonicalize()
-            .map_err(|e| ui_language::message!("{}: {e}", "{}：{e}", source.display()))?
-    } else {
-        source.clone()
     };
-    let parent = path.parent().ok_or(ui_language::text("Invalid configuration directory", "配置目录无效"))?;
-    let mut positions = Vec::new();
-    let mut update = || -> io::Result<usize> {
-        if action == Action::Install {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
-        }
-        // The directory inode stays stable across atomic replacement of the settings file.
-        // The daemon's Codex reader observes a single atomically published hooks.json.
-        let _lock = if passive_codex {
-            None
+    let update = || -> io::Result<usize> {
+        let _lock = lock_directory(path.parent().unwrap(), action)?;
+        if tool == "qoder" {
+            shared::configure(&path, tool, QODER, action, |_, _| {})
         } else {
-            let dir = match File::open(parent) {
-                Ok(dir) => dir,
-                Err(e) if e.kind() == io::ErrorKind::NotFound && action != Action::Install => return Ok(0),
-                Err(e) => return Err(e),
-            };
-            if action == Action::Status { dir.lock_shared()?; } else { dir.lock()?; }
-            Some(dir)
-        };
-        match tool {
-            "codex" => shared::configure(&path, tool, CODEX, action, |event, group| positions.push((event, group))),
-            "qoder" => shared::configure(&path, tool, QODER, action, |_, _| {}),
-            _ => plugin::configure(&path, action),
+            plugin::configure(&path, action)
         }
     };
-    let found = update().map_err(|e| {
-        if passive_codex {
-            codex::hooks_unreadable().to_owned()
-        } else {
-            ui_language::message!("{}: {e}", "{}：{e}", path.display())
-        }
-    })?;
-    let warning = if positions.is_empty() {
-        None
-    } else {
-        codex::warning(&source, codex_home, &positions, found)
+    let found = update().map_err(|e| format!("{}: {e}", path.display()))?;
+    let registration = if found == total { Registration::Connected } else { Registration::Absent };
+    Ok(Status { found, total, path, warning: None, registration })
+}
+
+// Directory locks survive atomic replacement of individual configuration files.
+fn lock_directory(parent: &Path, action: Action) -> io::Result<Option<File>> {
+    if action == Action::Install {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    }
+    let dir = match File::open(parent) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && action != Action::Install => return Ok(None),
+        Err(e) => return Err(e),
     };
-    Ok(Status { found, total, path, warning })
+    if action == Action::Status { dir.lock_shared()?; } else { dir.lock()?; }
+    Ok(Some(dir))
 }
 
 fn handler(tool: &str, event: &str) -> Value {

@@ -1,4 +1,4 @@
-//! Antigravity discovers a native plugin directory with a root manifest and hooks.json.
+//! Publish complete, owned plugin files and never overwrite local edits.
 use crate::ui_language;
 use super::{ANTIGRAVITY, Action, handler, read_file, write_atomic};
 use serde_json::{Value, json};
@@ -37,27 +37,33 @@ fn publish_new(path: &Path, definitions: &[(&str, Value)]) -> io::Result<()> {
     let result = (|| {
         for (name, expected) in definitions {
             let text = serde_json::to_string_pretty(expected)? + "\n";
-            write_atomic(&stage.join(name), None, &text)?;
+            let file = stage.join(name);
+            fs::create_dir_all(file.parent().unwrap())?;
+            write_atomic(&file, None, &text)?;
         }
         fs::rename(&stage, path)
     })();
     if result.is_err() {
-        for (name, _) in definitions {
-            let _ = fs::remove_file(stage.join(name));
-        }
-        let _ = fs::remove_dir(stage);
+        let _ = fs::remove_dir_all(stage);
     }
     result
 }
 
 pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
-    let definitions = definitions();
+    configure_files(path, action, &definitions())
+}
+
+pub(super) fn configure_files(
+    path: &Path,
+    action: Action,
+    definitions: &[(&str, Value)],
+) -> io::Result<usize> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => (),
         Ok(_) => return Err(io::Error::other(ui_language::text("The plugin path is not a regular directory", "插件路径不是普通目录"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if action == Action::Install {
-                publish_new(path, &definitions)?;
+                publish_new(path, definitions)?;
                 return Ok(definitions.len());
             }
             return Ok(0);
@@ -65,10 +71,16 @@ pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
         Err(e) => return Err(e),
     }
 
-    // Validate both files before changing either. A locally edited plugin stays intact.
+    // Validate the whole package before changing any file.
     let mut existing = Vec::new();
-    for (name, expected) in &definitions {
-        let source = read_file(&path.join(name))?;
+    for (name, expected) in definitions {
+        let file = path.join(name);
+        for dir in file.ancestors().skip(1).take_while(|p| *p != path) {
+            if dir.is_symlink() {
+                return Err(io::Error::other(ui_language::text("Unexpected link in plugin directory", "插件目录中存在意外的符号链接")));
+            }
+        }
+        let source = read_file(&file)?;
         if let Some(text) = &source {
             let observed: Value = serde_json::from_str(text)?;
             if observed != *expected {
@@ -90,6 +102,7 @@ pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
         Action::Install => {
             for ((name, expected), source) in definitions.iter().zip(&existing) {
                 if source.is_none() {
+                    fs::create_dir_all(path.join(name).parent().unwrap())?;
                     let text = serde_json::to_string_pretty(expected)? + "\n";
                     write_atomic(&path.join(name), None, &text)?;
                 }
@@ -104,6 +117,14 @@ pub(super) fn configure(path: &Path, action: Action) -> io::Result<usize> {
                         return Err(io::Error::other(ui_language::text("The plugin file changed. Try again.", "插件文件已更改，请重试")));
                     }
                     fs::remove_file(file)?;
+                }
+                for dir in path.join(name).ancestors().skip(1).take_while(|p| *p != path) {
+                    match fs::remove_dir(dir) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => break,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             match fs::remove_dir(path) {

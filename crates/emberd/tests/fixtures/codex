@@ -1,0 +1,39 @@
+#!/bin/sh
+# Minimal local marketplace for tests. Only touch the isolated fixture profile.
+set -eu
+test -n "${CODEX_HOME:-}"
+test "$1" = plugin
+shift
+config="$CODEX_HOME/config.toml"
+source="$CODEX_HOME/ember-marketplace"
+cache="$CODEX_HOME/plugins/cache/ember-local/ember/1.0.0"
+remove_section() {
+    awk -v section="$1" '/^\[/{skip = ($0 == section)} !skip' "$config" > "$config.tmp"
+    mv "$config.tmp" "$config"
+}
+case "$*" in
+    --help) test "${EMBER_TEST_LEGACY:-0}" != 1 ;;
+    "marketplace add "*)
+        test "$3" = "$source"
+        if ! grep -q '^\[marketplaces.ember-local\]' "$config" 2>/dev/null; then
+            printf '\n[marketplaces.ember-local]\nsource_type = "local"\nsource = "%s"\n' "$3" >> "$config"
+        fi ;;
+    "add ember@ember-local")
+        test "${EMBER_TEST_PLUGIN_FAIL:-0}" != 1
+        mkdir -p "$cache"
+        cp -R "$source/plugins/ember/." "$cache/"
+        if ! grep -q '^\[plugins."ember@ember-local"\]' "$config"; then
+            printf '\n[plugins."ember@ember-local"]\nenabled = true\n' >> "$config"
+        else
+            # The native CLI re-enables a plugin when it is added again.
+            awk '/^\[/{owned = ($0 == "[plugins.\"ember@ember-local\"]")}
+                 owned && /^enabled = / { $0 = "enabled = true" } {print}' "$config" > "$config.tmp"
+            mv "$config.tmp" "$config"
+        fi ;;
+    "remove ember@ember-local")
+        remove_section '[plugins."ember@ember-local"]'
+        rm -f "$cache/.codex-plugin/plugin.json" "$cache/hooks/hooks.json" ;;
+    "marketplace remove ember-local")
+        remove_section '[marketplaces.ember-local]' ;;
+    *) exit 2 ;;
+esac

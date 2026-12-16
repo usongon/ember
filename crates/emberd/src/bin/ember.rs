@@ -260,6 +260,8 @@ fn integration_status(json: bool) -> Vec<String> {
             let mut status = match registration {
                 Ok(registration) => {
                     let mut row = serde_json::json!({"installed": registration.installed(), "last_event_at": last});
+                    if tool == "codex" { row["actions"] = serde_json::json!(registration.actions()); }
+                    if registration.update_available() { row["update_available"] = true.into(); }
                     if let Some(w) = registration.warning { row["warning"] = w.into(); }
                     row
                 }
@@ -295,8 +297,14 @@ fn cmd_integrate(args: &[String]) {
     if action == "remove" {
         emberd::hooks::clear_tool(&paths::runtime_dir(), tool).unwrap_or_else(|e| fail(e));
         println!("{}", ui_language::text("Integration removed.", "已移除接入。"));
+        if let Some(warning) = registration.warning { println!("{warning}"); }
     } else {
         println!("{}", ui_language::text("Integration settings saved.", "接入设置已保存。"));
+        if registration.update_available() {
+            println!("{}", ui_language::text(
+                "Using shared hooks.json. Update Codex CLI to install the isolated Ember plugin.",
+                "当前使用共享 hooks.json。更新 Codex CLI 后可安装独立的 Ember 插件。"));
+        }
         if let Some(w) = registration.warning {
             println!("{w}");
         } else if tool != "codex" {
