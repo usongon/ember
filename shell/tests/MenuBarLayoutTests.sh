@@ -9,6 +9,7 @@ mkdir -p "$app/MacOS" "$app/Resources/bin" "$app/Resources/test-home"
 target_dir="${CARGO_TARGET_DIR:-$tmp/target}"
 cargo build --locked --target-dir "$target_dir" -p emberd --bin ember
 cp "$target_dir/debug/ember" "$app/Resources/bin/fixture-ember"
+cp crates/emberd/tests/fixtures/codex "$app/Resources/bin/"
 cp -R shell/en.lproj shell/zh-Hans.lproj "$app/Resources/"
 cat > "$app/Info.plist" <<'PLIST'
 <plist version="1.0"><dict>
@@ -30,7 +31,11 @@ case "$1" in
         sleep 0.2
         cat "$bin/../status.json" ;;
     config|integrate)
-        exec /usr/bin/env -i EMBER_UI_LANGUAGE="$EMBER_UI_LANGUAGE" HOME="$bin/../test-home" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$bin/fixture-ember" "$@" ;;
+        home=$(cd "$bin/../test-home" && pwd -P)
+        legacy=0
+        if [ -f "$bin/../legacy" ]; then legacy=1; fi
+        exec /usr/bin/env -i EMBER_UI_LANGUAGE="$EMBER_UI_LANGUAGE" EMBER_TEST_LEGACY="$legacy" \
+            HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$bin/fixture-ember" "$@" ;;
     *) exit 1 ;;
 esac
 CLI

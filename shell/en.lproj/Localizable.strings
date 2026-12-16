@@ -54,6 +54,9 @@
 "Integration removed." = "Integration removed.";
 "Integration settings saved. In Antigravity, open Customizations → Installed and check that Ember is enabled, or enter /hooks in the CLI." = "Integration settings saved. In Antigravity, open Customizations → Installed and check that Ember is enabled, or enter /hooks in the CLI.";
 "Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check." = "Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check.";
+"Review Codex hooks" = "Review Codex hooks";
+"Review Ember settings" = "Review Ember settings";
+"Run ember doctor for details" = "Run ember doctor for details";
 "Review hooks" = "Review hooks";
 "Integration settings saved." = "Integration settings saved.";
 "Invalid settings. Sleep is allowed." = "Invalid settings. Sleep is allowed.";
@@ -67,6 +70,7 @@
 "Low battery protection" = "Low battery protection";
 "Low battery. Sleep is allowed." = "Low battery. Sleep is allowed.";
 "More actions" = "More actions";
+"Move Ember’s hooks to a local Codex plugin." = "Move Ember’s hooks to a local Codex plugin.";
 "No tasks detected" = "No tasks detected";
 "Notify Ember when tasks start and finish" = "Notify Ember when tasks start and finish";
 "Notify me when low battery protection starts" = "Notify me when low battery protection starts";
@@ -84,6 +88,7 @@
 "Remove background service…" = "Remove background service…";
 "Remove" = "Remove";
 "Removing background service…" = "Removing background service…";
+"Repair" = "Repair";
 "Repair background service…" = "Repair background service…";
 "Restoring lid-closed sleep settings" = "Restoring lid-closed sleep settings";
 "Restoring system sleep settings" = "Restoring system sleep settings";
@@ -115,6 +120,8 @@
 "Undo" = "Undo";
 "Unknown status" = "Unknown status";
 "Update background service…" = "Update background service…";
+"Update" = "Update";
+"Using shared Codex hooks. Install or upgrade Codex CLI to switch to the plugin." = "Using shared Codex hooks. Install or upgrade Codex CLI to switch to the plugin.";
 "Updating or repairing background service…" = "Updating or repairing background service…";
 "Waiting for the power helper" = "Waiting for the power helper";
 "Working…" = "Working…";

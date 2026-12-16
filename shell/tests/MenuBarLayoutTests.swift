@@ -14,14 +14,15 @@ enum EmberService {
     }
 }
 
-private func setFixture(_ status: String, agents: Int = 0, connected: Bool = true) {
+private func setFixture(_ status: String, agents: Int = 0, connected: Bool = true, warnings: [String]? = nil) {
     let rows: [[String: Any]] = (0..<agents).map { ["name": "Tool \($0)", "sessions": 1] }
-    let snapshot: [String: Any] = [
+    var snapshot: [String: Any] = [
         "status": status, "hold": status != "idle", "idle_protected": status != "idle",
         "manual": "auto", "agents": rows, "desired_disablesleep": false, "daemon_version": "0.0.1", "daemon_build": 7,
         "helper": ["connected": connected, "version": "0.0.1", "build": 7, "actual": false] as [String: Any],
         "battery": ["present": false]
     ]
+    snapshot["warnings"] = warnings
     let file = Bundle.main.resourceURL!.appendingPathComponent("status.json")
     try! JSONSerialization.data(withJSONObject: snapshot).write(to: file, options: .atomic)
 }
@@ -98,6 +99,46 @@ private final class ClickProbe: NSView {
         require(window.frame.insetBy(dx: -1, dy: -1).contains(content), "\(state): clipped panel content")
         require(abs(content.height - panel.contentSize.height) <= 1, "\(state): stale popover size")
         require(abs(content.height - view.fittingSize.height) <= 1, "\(state): panel too small for its rows")
+        require(abs(content.width - 260) <= 1, "\(state): unexpected menu width")
+    }
+
+    private func checkWarnings(_ model: Model) async {
+        let warning = "[codex-hooks] " + String(repeating: "Check /hooks. ", count: 30)
+        let height = popover!.contentSize.height // Holding, two agents, no warnings field.
+        for warnings in [[warning], [], [warning, warning]] {
+            setFixture("holding", agents: 2, warnings: warnings)
+            model.refresh(force: true)
+            await wait(for: "warning refresh") { model.live?.warnings == warnings }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            checkLayout("warnings/\(warnings.count)")
+            let extra = popover!.contentSize.height - height
+            require(warnings.isEmpty ? abs(extra) <= 1 : (12...28).contains(extra), "expected one warning row only when needed")
+        }
+    }
+
+    private func checkCodexReview(_ model: Model) async {
+        // Simulate a Codex CLI without plugin support, then upgrade the CLI.
+        let legacy = Bundle.main.resourceURL!.appendingPathComponent("legacy")
+        try! Data().write(to: legacy)
+        let setup = SettingsModel()
+        await setup.changeIntegration("codex", .connect)
+        try! FileManager.default.removeItem(at: legacy)
+        require(setup.integrationMessage.contains("Codex CLI"), "shared hooks fallback was not explained")
+        let settings = NSApp.windows.first { $0.isVisible && $0.title == L("Ember Settings") }!
+        await wait(for: "preferences to load") { settings.frame.height > 160 }
+        let collapsed = settings.frame.height
+        setFixture("grace", warnings: ["[codex-hooks] Check /hooks"])
+        click()
+        await wait(for: "Codex warning in grace") { self.popover!.isShown && model.live?.status == "grace" }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        checkLayout("grace with Codex warning")
+        let panel = popover!.contentViewController!.view
+        // The warning sits just above the separator and the four 28pt mode rows.
+        click(in: panel, at: NSPoint(x: 72, y: panel.bounds.height - 139))
+        await wait(for: "integration settings in existing window") {
+            !self.popover!.isShown && settings.isVisible && settings.frame.height > collapsed + 80 && !model.reviewCodex
+        }
+        print("Codex warning expanded settings from \(collapsed) to \(settings.frame.height)pt")
     }
 
     @objc private func shortcutOpened(_ note: Notification) {
@@ -120,6 +161,32 @@ private final class ClickProbe: NSView {
         menu.cancelTracking()
     }
 
+    private func checkCodexRecovery(_ settings: SettingsModel) async {
+        let profile = Bundle.main.resourceURL!.appendingPathComponent("test-home/.codex")
+        let cached = profile.appendingPathComponent("plugins/cache/ember-local/ember/1.0.0/hooks/hooks.json")
+        try! FileManager.default.removeItem(at: cached)
+        await settings.refreshIntegrations()
+        require(settings.integrations["codex"]?.availableActions == [.repair, .disconnect], "missing Codex recovery actions")
+        await settings.changeIntegration("codex", .repair)
+        require(settings.integrations["codex"]?.installed == true, "Codex repair failed: \(settings.integrationMessage)")
+
+        let shared = profile.appendingPathComponent("hooks.json")
+        let previous = try? Data(contentsOf: shared)
+        defer {
+            if let previous { try! previous.write(to: shared) }
+            else { try? FileManager.default.removeItem(at: shared) }
+        }
+        let broken = Data("{bad".utf8)
+        try! broken.write(to: shared)
+        await settings.refreshIntegrations()
+        require(settings.integrations["codex"]?.availableActions == [.disconnect], "only the owned plugin can be removed")
+        await settings.changeIntegration("codex", .disconnect)
+        require(!FileManager.default.fileExists(atPath: cached.path), "Codex plugin not disconnected")
+        require(settings.integrationMessage.hasPrefix(L("Integration removed.")) && settings.integrationMessage.contains("hooks.json"),
+                "missing partial removal guidance: \(settings.integrationMessage)")
+        require((try? Data(contentsOf: shared)) == broken, "disconnect changed unreadable shared hooks")
+    }
+
     private func checkSettingsIntegrations() async {
         let settings = SettingsModel()
         await settings.load()
@@ -132,16 +199,24 @@ private final class ClickProbe: NSView {
         settings.draft.notify.toggle()
         let unsaved = settings.draft
         await settings.refreshIntegrations()
+        let legacy = settings.integrations["codex"]
+        require(legacy?.installed == true && legacy?.update_available == true, "legacy hooks should offer an in-place update")
+        require(legacy?.availableActions == [.update, .disconnect], "missing legacy actions")
+        await settings.changeIntegration("codex", .update)
+        let plugin = settings.integrations["codex"]
+        require(plugin?.installed == true && plugin?.update_available != true, "Codex migration failed: \(settings.integrationMessage)")
+        await checkCodexRecovery(settings)
+        await settings.refreshIntegrations()
         for tool in ["antigravity", "codex", "qoder"] {
             require(settings.integrations[tool]?.installed == false, "initial \(tool) integration status")
-            await settings.changeIntegration(tool, remove: false)
+            await settings.changeIntegration(tool, .connect)
             require(settings.integrations[tool]?.installed == true, "install \(tool): \(settings.integrationMessage)")
             if tool == "codex" {
                 require(settings.integrations[tool]?.warning?.contains("/hooks") == true, "missing Codex review guidance")
             }
             require(!settings.updatingIntegrations && !settings.integrationMessage.isEmpty, "install result missing")
             require(settings.draft == unsaved && settings.dirty, "install lost unsaved preferences")
-            await settings.changeIntegration(tool, remove: true)
+            await settings.changeIntegration(tool, .disconnect)
             require(settings.integrations[tool]?.installed == false, "remove \(tool): \(settings.integrationMessage)")
             require(settings.draft == unsaved && settings.dirty, "remove lost unsaved preferences")
         }
@@ -149,7 +224,7 @@ private final class ClickProbe: NSView {
         require(persisted.map(PreferencesDraft.init) == original, "integration actions saved in-progress preferences")
         await settings.save()
         require(!settings.dirty && settings.saved.map(PreferencesDraft.init) == unsaved, "draft could not be saved afterwards")
-        await settings.changeIntegration("codex", remove: false)
+        await settings.changeIntegration("codex", .connect)
         settings.draft.disabled.insert("codex")
         await settings.save()
         let disabled = settings.integrations["codex"]
@@ -157,7 +232,7 @@ private final class ClickProbe: NSView {
         settings.draft.disabled.remove("codex")
         await settings.save()
         require(settings.integrations["codex"]?.preset_enabled == true, "saved preset should re-enable Codex events")
-        await settings.changeIntegration("codex", remove: true)
+        await settings.changeIntegration("codex", .disconnect)
         print("Settings model integration checks passed")
     }
 
@@ -186,6 +261,7 @@ private final class ClickProbe: NSView {
             try? await Task.sleep(nanoseconds: 80_000_000)
             checkLayout("\(status)/\(count)")
         }
+        await checkWarnings(model)
         let fixture = Bundle.main.resourceURL!.appendingPathComponent("status.json")
         try! FileManager.default.removeItem(at: fixture)
         model.refresh(force: true)
@@ -262,6 +338,7 @@ private final class ClickProbe: NSView {
         await wait(for: "settings to replace panel") {
             !self.popover!.isShown && NSApp.windows.contains { $0.isVisible && $0.title == L("Ember Settings") }
         }
+        await checkCodexReview(model)
         await checkSettingsIntegrations()
         print("Menu bar layout checks passed")
         exit(0)

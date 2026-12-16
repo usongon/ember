@@ -9,6 +9,7 @@ final class Model: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var checking = true
     @Published var message = ""
+    @Published var reviewCodex = false
 
     private var menuOpen = false
     private var fetching = false
@@ -233,6 +234,21 @@ struct MenuPanel: View {
                     if let until = LiveStatus.date(live.manual_until) {
                         Text(L("Automatic resumes at %@", until.formatted(date: .omitted, time: .shortened)))
                     }
+                    if let warning = live.menuWarning {
+                        let label = HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                            Text(warning.title).lineLimit(1)
+                        }
+                        if warning == .diagnostic {
+                            label
+                        } else {
+                            Button {
+                                model.reviewCodex = warning == .codex
+                                openSettings()
+                            } label: { label }
+                            .buttonStyle(.link).foregroundStyle(Color.accentColor)
+                        }
+                    }
                 }
                 .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 10)
                 modeList(live)
@@ -307,17 +323,22 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    func changeIntegration(_ tool: String, remove: Bool) async {
+    func changeIntegration(_ tool: String, _ action: IntegrationAction) async {
         guard !updatingIntegrations else { return }
         updatingIntegrations = true
         defer { updatingIntegrations = false }
         do {
-            let args = remove ? ["integrate", tool, "--remove"] : ["integrate", tool]
-            _ = try await Task.detached { try EmberCLI.run(args) }.value
-            if remove {
-                integrationMessage = L("Integration removed.")
+            let output = try await Task.detached { try EmberCLI.run(action.arguments(for: tool)) }.value
+            await readIntegrations()
+            guard let status = integrations[tool] else { return }
+            if action == .disconnect {
+                // The CLI also reports any registrations it could not safely remove.
+                let result = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                integrationMessage = result.isEmpty ? L("Integration removed.") : result
             } else {
                 switch tool {
+                case "codex" where status.update_available == true:
+                    integrationMessage = L("Using shared Codex hooks. Install or upgrade Codex CLI to switch to the plugin.")
                 case "qoder":
                     integrationMessage = L("Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check.")
                 case "antigravity":
@@ -326,8 +347,10 @@ final class SettingsModel: ObservableObject {
                     integrationMessage = L("Integration settings saved.")
                 }
             }
-        } catch { integrationMessage = error.localizedDescription }
-        await readIntegrations()
+        } catch {
+            integrationMessage = error.localizedDescription
+            await readIntegrations()
+        }
     }
 
     func load() async {
@@ -487,14 +510,22 @@ struct SettingsView: View {
                     HStack {
                         Text(name)
                         Spacer()
-                        if let configured = state?.installed {
-                            if let label = state?.label(enabled: enabled) {
+                        if let state, state.installed != nil {
+                            if let label = state.label(enabled: enabled) {
                                 Text(label).font(.caption).foregroundStyle(.secondary)
                             }
-                            Button(configured ? L("Disconnect") : L("Connect")) {
-                                Task { await settings.changeIntegration(id, remove: configured) }
+                            ForEach(state.availableActions, id: \.self) { action in
+                                let button = Button(action.title) {
+                                    Task { await settings.changeIntegration(id, action) }
+                                }
+                                .controlSize(.small)
+                                .disabled(!action.isEnabled(presetEnabled: enabled, serviceCurrent: model.service == .current))
+                                if action == .update {
+                                    button.help(L("Move Ember’s hooks to a local Codex plugin."))
+                                } else {
+                                    button
+                                }
                             }
-                            .disabled(!configured && (model.service != .current || !enabled))
                         } else if let error = state?.error {
                             Text(error).font(.caption).foregroundStyle(.secondary)
                         } else {
@@ -512,16 +543,25 @@ struct SettingsView: View {
             }
             .padding(.top, 6)
             .disabled(settings.updatingIntegrations)
-            .task { await settings.refreshIntegrations() }
+            .task { if !model.reviewCodex { await settings.refreshIntegrations() } }
         }
     }
 
     var body: some View {
         let availableHeight = min(520, max(180, (NSScreen.main?.visibleFrame.height ?? 700) - 120))
         VStack(spacing: 0) {
-            ViewThatFits(in: .vertical) {
-                preferences.fixedSize(horizontal: false, vertical: true)
-                ScrollView { preferences }.frame(height: availableHeight)
+            ScrollViewReader { reader in
+                ViewThatFits(in: .vertical) {
+                    preferences.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { preferences }.frame(height: availableHeight)
+                }
+                .task(id: model.reviewCodex && settings.saved != nil) {
+                    guard model.reviewCodex, settings.saved != nil else { return }
+                    eventsExpanded = true
+                    await settings.refreshIntegrations()
+                    reader.scrollTo("Codex", anchor: .center)
+                    model.reviewCodex = false
+                }
             }
             .frame(maxHeight: availableHeight)
             Divider()

@@ -96,6 +96,40 @@ struct LiveStatus: Decodable {
     let blocked_reason: String?
     let battery_threshold: Int?
     let manual_until: String?
+    let warnings: [String]?
+
+    enum MenuWarning {
+        case codex, settings, diagnostic
+
+        var title: String {
+            switch self {
+            case .codex: return L("Review Codex hooks")
+            case .settings: return L("Review Ember settings")
+            case .diagnostic: return L("Run ember doctor for details")
+            }
+        }
+    }
+
+    // Keep one actionable line. The daemon's diagnostic text may use a different
+    // language, and the headline and repair button already explain some failures.
+    var menuWarning: MenuWarning? {
+        var result: MenuWarning?
+        for warning in warnings ?? [] {
+            let text = warning.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            if text.hasPrefix("[codex-hooks]") { return .codex }
+            if text.hasPrefix("[helper]"), !helper.connected || helper.last_error != nil { continue }
+            if text.hasPrefix("[battery]"), blocked_reason == "low_battery" { continue }
+            if text.hasPrefix("[power]"),
+               blocked_reason == "battery_unknown" || battery.stale == true || (hold && idle_protected == false) { continue }
+            if text.hasPrefix("[config]") {
+                if blocked_reason != "invalid_config" { result = .settings }
+            } else if result == nil {
+                result = .diagnostic
+            }
+        }
+        return result
+    }
 
     static func date(_ value: String?) -> Date? {
         guard let value else { return nil }
@@ -155,18 +189,49 @@ struct LiveStatus: Decodable {
     }
 }
 
+enum IntegrationAction: String {
+    case connect, update, repair, disconnect
+
+    var title: String {
+        switch self {
+        case .connect: return L("Connect")
+        case .update: return L("Update")
+        case .repair: return L("Repair")
+        case .disconnect: return L("Disconnect")
+        }
+    }
+
+    func isEnabled(presetEnabled: Bool, serviceCurrent: Bool) -> Bool {
+        self == .disconnect || (presetEnabled && serviceCurrent)
+    }
+
+    func arguments(for tool: String) -> [String] {
+        self == .disconnect ? ["integrate", tool, "--remove"] : ["integrate", tool]
+    }
+}
+
 struct IntegrationStatus: Decodable {
     let installed: Bool?
+    let update_available: Bool?
     let error: String?
     let warning: String?
     let last_event_at: String?
     let preset_enabled: Bool?
+    private let actions: [String]?
+
+    var availableActions: [IntegrationAction] {
+        // Only fall back for older status rows. An empty list explicitly forbids changes.
+        if let actions { return actions.compactMap(IntegrationAction.init(rawValue:)) }
+        guard let installed else { return [] }
+        if !installed { return [.connect] }
+        return update_available == true ? [.update, .disconnect] : [.disconnect]
+    }
 
     func label(enabled: Bool) -> String? {
         guard let installed else { return nil }
         if !enabled { return installed ? L("Connected · events ignored") : L("Auto-detection off") }
-        if installed && last_event_at != nil { return L("Event received") }
         if warning != nil { return L("Review hooks") }
+        if installed && last_event_at != nil { return L("Event received") }
         return installed ? L("Configured") : nil
     }
 }

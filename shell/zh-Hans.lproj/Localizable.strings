@@ -36,7 +36,7 @@
 "Copy" = "复制";
 "Couldn’t load settings. %@" = "无法读取设置。%@";
 "Cut" = "剪切";
-"Disconnect" = "移除接入";
+"Disconnect" = "断开";
 "Edit" = "编辑";
 "Ember %@" = "Ember %@";
 "Ember Settings" = "Ember 设置";
@@ -54,6 +54,9 @@
 "Integration removed." = "已移除接入。";
 "Integration settings saved. In Antigravity, open Customizations → Installed and check that Ember is enabled, or enter /hooks in the CLI." = "接入设置已保存。在 Antigravity 的 Customizations → Installed 确认 Ember 已启用，或在 CLI 输入 /hooks 检查。";
 "Integration settings saved. Restart the editor if you use Qoder IDE or its JetBrains plugin. In Qoder CLI, enter /hooks in a trusted working directory to check." = "接入设置已保存。使用 Qoder IDE 或 JetBrains 插件时，请重启编辑器。使用 Qoder CLI 时，请在受信任的工作目录输入 /hooks 查看。";
+"Review Codex hooks" = "检查 Codex Hook";
+"Review Ember settings" = "检查 Ember 设置";
+"Run ember doctor for details" = "运行 ember doctor 查看详情";
 "Review hooks" = "检查 Hook";
 "Integration settings saved." = "接入设置已保存。";
 "Invalid settings. Sleep is allowed." = "设置有误，已允许休眠";
@@ -67,6 +70,7 @@
 "Low battery protection" = "低电量保护";
 "Low battery. Sleep is allowed." = "低电量保护中，已允许休眠";
 "More actions" = "更多操作";
+"Move Ember’s hooks to a local Codex plugin." = "将 Ember 的 Hook 迁移到本地 Codex 插件。";
 "No tasks detected" = "暂未检测到任务";
 "Notify Ember when tasks start and finish" = "任务开始和结束时通知 Ember";
 "Notify me when low battery protection starts" = "触发低电量保护时通知我";
@@ -84,6 +88,7 @@
 "Remove background service…" = "移除后台服务…";
 "Remove" = "移除";
 "Removing background service…" = "正在移除后台服务…";
+"Repair" = "修复";
 "Repair background service…" = "修复后台服务…";
 "Restoring lid-closed sleep settings" = "正在恢复合盖休眠设置";
 "Restoring system sleep settings" = "正在恢复系统休眠设置";
@@ -115,6 +120,8 @@
 "Undo" = "撤销";
 "Unknown status" = "状态未知";
 "Update background service…" = "更新后台服务…";
+"Update" = "更新";
+"Using shared Codex hooks. Install or upgrade Codex CLI to switch to the plugin." = "正在使用 Codex 全局 Hook。安装或升级 Codex CLI 后，可点「更新」切换到插件。";
 "Updating or repairing background service…" = "正在更新或修复后台服务…";
 "Waiting for the power helper" = "正在等待电源助手连接";
 "Working…" = "正在处理…";
