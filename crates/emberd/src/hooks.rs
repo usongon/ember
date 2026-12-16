@@ -531,16 +531,12 @@ fn ring(runtime: &Path) {
     let (tx, rx) = std::sync::mpsc::channel();
     if std::thread::Builder::new()
         .spawn(move || {
-            if let Ok(mut stream) = UnixStream::connect(socket) {
-                if stream
-                    .set_write_timeout(Some(Duration::from_millis(50)))
-                    .is_ok()
-                {
-                    if let Ok(mut line) = serde_json::to_vec(&Request::Kick) {
-                        line.push(b'\n');
-                        let _ = stream.write_all(&line);
-                    }
-                }
+            if let Ok(mut stream) = UnixStream::connect(socket)
+                && stream.set_write_timeout(Some(Duration::from_millis(50))).is_ok()
+                && let Ok(mut line) = serde_json::to_vec(&Request::Kick)
+            {
+                line.push(b'\n');
+                let _ = stream.write_all(&line);
             }
             let _ = tx.send(());
         })

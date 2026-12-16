@@ -129,10 +129,10 @@ fn main() {
         return;
     }
     restore_sleep(&PmsetExec, wait_for_restoration_retry);
-    if let [sock, uid, cdhash] = args.as_slice() {
-        if let Ok(identity) = PeerIdentity::new(uid, cdhash) {
-            run(sock, &identity, &PmsetExec);
-        }
+    if let [sock, uid, cdhash] = args.as_slice()
+        && let Ok(identity) = PeerIdentity::new(uid, cdhash)
+    {
+        run(sock, &identity, &PmsetExec);
     }
     // An old LaunchDaemon plist can briefly start this binary during an upgrade.
     // Sleep is restored. Wait for launchd to replace the job with its pinned configuration.
