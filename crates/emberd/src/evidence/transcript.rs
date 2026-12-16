@@ -1020,7 +1020,18 @@ pub(super) struct Transcripts {
     failures: HashMap<String, DateTime<Utc>>,
 }
 
+/// All readers in one evaluation share the same observation time and cache retention set.
+pub(super) struct TranscriptScan<'a> {
+    pub logs: &'a mut Transcripts,
+    pub now: DateTime<Utc>,
+    pub recent: HashSet<PathBuf>,
+}
+
 impl Transcripts {
+    pub fn scan(&mut self, now: DateTime<Utc>) -> TranscriptScan<'_> {
+        TranscriptScan { logs: self, now, recent: HashSet::new() }
+    }
+
     pub fn track_qoder_failure(&mut self, hook: &HookState) {
         if hook.tool == "qoder" && let Some(at) = hook.qoder_failure_at {
             self.failures.insert(hook.session_id.clone(), at);
@@ -1047,32 +1058,6 @@ impl Transcripts {
             }
         }
         owners
-    }
-
-    /// Receipt hints can be historical, duplicated or from an earlier turn.
-    /// Reconcile them against the current indexed transcript and parent turn.
-    pub fn qoder_owner(
-        &mut self,
-        candidates: Vec<PathBuf>,
-        base: &Path,
-        files: &super::history::FileView<'_>,
-        output: &Path,
-        task: &str,
-        now: DateTime<Utc>,
-        retained: &mut HashSet<PathBuf>,
-    ) -> Result<Option<PathBuf>, ()> {
-        let mut owner = None;
-        for path in candidates {
-            if owner.as_ref() == Some(&path) { continue; }
-            let Some(meta) = files.metadata(&path) else { continue };
-            if !super::qoder_receipts::owned_primary(base, &path, meta).map_err(|_| ())? { continue; }
-            retained.insert(path.clone());
-            let log = self.inspect(Format::Qoder, &path, meta, now).ok_or(())?;
-            if !log.owns_output_path(Format::Qoder, task, output) { continue; }
-            if owner.is_some() { return Ok(None); }
-            owner = Some(path);
-        }
-        Ok(owner)
     }
 
     /// Unrecognized formats retain mtime-based protection.

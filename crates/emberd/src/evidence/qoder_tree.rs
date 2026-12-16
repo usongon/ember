@@ -2,7 +2,7 @@
 //! and session. Cache indirect edges for one evaluation of one configured rule.
 use super::history::{FileIndex, FileView, Rule, WorkingFiles};
 use super::qoder_receipts::{sidechain_parent, valid_agent_id};
-use super::transcript::{Format, Transcripts};
+use super::transcript::{Format, TranscriptScan, Transcripts};
 use crate::hooks::HookState;
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -30,13 +30,11 @@ pub(super) enum WorkerCheck<'a> {
 
 pub(super) fn qoder_agent_authorized(
     trees: &mut QoderTrees,
-    transcripts: &mut Transcripts,
+    scan: &mut TranscriptScan<'_>,
     base: &Path,
     files: &FileView<'_>,
     child: &Path,
     check: WorkerCheck,
-    now: DateTime<Utc>,
-    recent: &mut HashSet<PathBuf>,
 ) -> Result<bool, ()> {
     let Some(agent) = worker_agent(child) else {
         return Ok(false);
@@ -47,7 +45,7 @@ pub(super) fn qoder_agent_authorized(
     let Some(session) = parent.file_stem().and_then(|stem| stem.to_str()) else {
         return Ok(false);
     };
-    let Some(worker) = owned_qoder_log(transcripts, base, files, child, now, recent)? else {
+    let Some(worker) = owned_qoder_log(scan, base, files, child)? else {
         return Ok(false);
     };
     if worker.id() != Some(session) {
@@ -55,7 +53,7 @@ pub(super) fn qoder_agent_authorized(
     }
     let started = worker.qoder_child_started_at();
     let work = worker.qoder_assistant_work();
-    let Some(main) = owned_qoder_log(transcripts, base, files, &parent, now, recent)? else {
+    let Some(main) = owned_qoder_log(scan, base, files, &parent)? else {
         return Ok(false);
     };
     if main.id() != Some(session) {
@@ -91,13 +89,13 @@ pub(super) fn qoder_agent_authorized(
         if files.metadata(&path).is_none() {
             continue;
         }
-        let Some(worker) = current_qoder_log(transcripts, base, &path, now)? else {
+        let Some(worker) = current_qoder_log(scan.logs, base, &path, scan.now)? else {
             continue;
         };
         if worker.id() != Some(session) {
             continue;
         }
-        recent.insert(path);
+        scan.recent.insert(path);
         pending.extend(worker.qoder_agents(fence).map(str::to_owned));
     }
     let owned = reachable.contains(agent);
@@ -113,9 +111,7 @@ pub(super) fn has_unfinished_work(
     rules: &[Rule],
     views: &[FileView<'_>],
     trees: &mut [QoderTrees],
-    transcripts: &mut Transcripts,
-    now: DateTime<Utc>,
-    recent: &mut HashSet<PathBuf>,
+    scan: &mut TranscriptScan<'_>,
 ) -> Result<bool, ()> {
     for ((rule_index, path), owner) in previous {
         let i = rules[*rule_index].output_for.unwrap_or(*rule_index);
@@ -129,7 +125,7 @@ pub(super) fn has_unfinished_work(
             continue;
         }
         let worker = root.is_some();
-        if let Some(log) = owned_qoder_log(transcripts, base, &views[i], log_path, now, recent)? {
+        if let Some(log) = owned_qoder_log(scan, base, &views[i], log_path)? {
             let pending = if owner.is_some() {
                 path.file_stem()
                     .and_then(|stem| stem.to_str())
@@ -149,7 +145,7 @@ pub(super) fn has_unfinished_work(
             if !worker
                 || qoder_agent_authorized(
                     &mut trees[i],
-                    transcripts,
+                    scan,
                     base,
                     &views[i],
                     log_path,
@@ -158,8 +154,6 @@ pub(super) fn has_unfinished_work(
                     } else {
                         WorkerCheck::Progress(Some(event))
                     },
-                    now,
-                    recent,
                 )?
             {
                 return Ok(true);
@@ -275,12 +269,10 @@ pub(super) fn qoder_worker_path(projects: &Path, path: &Path) -> bool {
 }
 
 pub(super) fn owned_qoder_log<'a>(
-    transcripts: &'a mut Transcripts,
+    scan: &'a mut TranscriptScan<'_>,
     base: &Path,
     files: &FileView<'_>,
     path: &Path,
-    now: DateTime<Utc>,
-    recent: &mut HashSet<PathBuf>,
 ) -> Result<Option<&'a super::transcript::Transcript>, ()> {
     let Some(meta) = files.metadata(path) else {
         return Ok(None);
@@ -288,9 +280,9 @@ pub(super) fn owned_qoder_log<'a>(
     if !super::qoder_receipts::owned_primary(base, path, meta).map_err(|_| ())? {
         return Ok(None);
     }
-    recent.insert(path.to_owned());
-    transcripts
-        .inspect(Format::Qoder, path, meta, now)
+    scan.recent.insert(path.to_owned());
+    scan.logs
+        .inspect(Format::Qoder, path, meta, scan.now)
         .map(Some)
         .ok_or(())
 }
@@ -299,13 +291,11 @@ pub(super) fn owned_qoder_log<'a>(
 // is still waiting for an Agent call, its worker can also supply progress.
 pub(super) fn qoder_agent_progress(
     trees: &mut QoderTrees,
-    transcripts: &mut Transcripts,
+    scan: &mut TranscriptScan<'_>,
     base: &Path,
     files: &FileView<'_>,
     child: &Path,
     events: &BTreeMap<(&str, &str), &HookState>,
-    now: DateTime<Utc>,
-    recent: &mut HashSet<PathBuf>,
 ) -> Result<Option<(String, DateTime<Utc>)>, ()> {
     if child.extension().is_none_or(|ext| ext != "jsonl") {
         return Ok(None);
@@ -319,17 +309,16 @@ pub(super) fn qoder_agent_progress(
     let event = events.get(&("Qoder", session)).copied();
     if !qoder_agent_authorized(
         trees,
-        transcripts,
+        scan,
         base,
         files,
         child,
         WorkerCheck::Progress(event),
-        now,
-        recent,
     )? {
         return Ok(None);
     }
-    let progress = transcripts
+    let progress = scan
+        .logs
         .cached(child)
         .and_then(|log| log.qoder_child_progress());
     Ok(progress.map(|at| (session.to_owned(), at)))

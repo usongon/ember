@@ -334,7 +334,7 @@ fn qoder_callback_preserves_the_previous_hard_stop_even_after_its_active_hook_ex
         let guards = emberd::hooks::read_for_activity(&f.runtime(), later, 900, &[], |stop| {
             !stop.active && stop.observed_at == hard_stop.observed_at
         });
-        assert_eq!(guards, [hard_stop.clone()]);
+        assert_eq!(guards, std::slice::from_ref(&hard_stop));
     }
     f.event("qoder", event("Stop"));
     let next_stop = serde_json::to_value(f.state("qoder")).unwrap();
@@ -703,12 +703,14 @@ fn housekeeping_prunes_disabled_sessions_but_keeps_live_task_guards() {
     let prompt = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","timestamp":now-Duration::days(10)});
     let task = json!({"type":"GENERIC","source":"MODEL","status":"RUNNING","content":"Tool is running as a background task with task id: guard/task-7"});
     fs::write(&primary, format!("{prompt}\n{task}\n")).unwrap();
-    let mut cfg = emberd::config::Config::default();
-    cfg.disabled_presets = vec!["codex".into(), "antigravity".into()];
-    cfg.file_rules.push(emberd::config::FileRule {
-        glob: brain.join("*/.system_generated/logs/transcript.jsonl").display().to_string(),
-        freshness_window_secs: 180,
-    });
+    let cfg = emberd::config::Config {
+        disabled_presets: vec!["codex".into(), "antigravity".into()],
+        file_rules: vec![emberd::config::FileRule {
+            glob: brain.join("*/.system_generated/logs/transcript.jsonl").display().to_string(),
+            freshness_window_secs: 180,
+        }],
+        ..Default::default()
+    };
     let count = |tool| fs::read_dir(f.runtime().join("hooks").join(tool)).unwrap().count();
     emberd::hooks::prune_disabled(&f.runtime(), &cfg, now);
     assert_eq!(count("codex"), 1);

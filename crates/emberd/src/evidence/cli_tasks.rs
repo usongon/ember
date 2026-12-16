@@ -430,9 +430,7 @@ impl CliTasks {
                 }
             }
         };
-        let Some(raw) = content.map(RawValue::get) else {
-            return None;
-        };
+        let raw = content?.get();
         if raw.starts_with('"') {
             if let Ok(text) = serde_json::from_str::<String>(raw) {
                 retire(&text);

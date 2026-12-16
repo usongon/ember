@@ -7,7 +7,7 @@ use super::history::{FileIndex, History, Rule, WorkingFiles};
 use super::transcript::{CODEX_SLEEP_LIMIT, Format, Transcript, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -352,7 +352,6 @@ impl FileSource {
             .map(|t| (now - t).num_seconds() >= COUNT_INTERVAL_SECS).unwrap_or(true);
         self.had_events = !event_by_session.is_empty();
         let mut sessions = BTreeSet::new();
-        let mut recent = HashSet::new();
         let mut qoder_trees: Vec<_> = self.history.rules.iter().map(|_| QoderTrees::default()).collect();
         let mut renewed_hooks = BTreeSet::new();
         let mut reasons = vec![];
@@ -360,7 +359,7 @@ impl FileSource {
         let cached = self.history.read();
         let index = self.history.for_evaluation(&cached, &self.working_files, &mut self.unpublished_files,
             window.now, window.cutoff);
-        let observed_at = sample_end();
+        let mut scan = self.transcripts.scan(sample_end());
         let mut working_files = WorkingFiles::new();
         let revision = self.history.revision();
         let complete = index.iter().all(|i| i.complete());
@@ -379,9 +378,9 @@ impl FileSource {
             let since = window.search_since(rule, hook_window);
             if let Some(i) = indexed_rule.output_for.filter(|_| rule.format == Some(Format::Qoder)) {
                 let mut sample = super::qoder_shell::ShellSample {
-                    known: self.transcripts.known_qoder_owners(), reverse_failed: false, history: &self.history, rule, primary: &index[i], outputs: files,
-                    events: &event_by_session, transcripts: &mut self.transcripts, trees: &mut qoder_trees[i],
-                    recent: &mut recent, now: observed_at, cutoff: progress_since,
+                    known: scan.logs.known_qoder_owners(), reverse_failed: false,
+                    history: &self.history, rule, primary: &index[i], outputs: files,
+                    events: &event_by_session, scan: &mut scan, trees: &mut qoder_trees[i], cutoff: progress_since,
                 };
                 let recovery = self.shell_recovery.entry(rule_index).or_default();
                 let shells = sample.collect(recovery, since, revision);
@@ -408,7 +407,7 @@ impl FileSource {
                 }
                 continue;
             }
-            for (evidence, evidence_meta, mtime) in files.fresh(since, observed_at.into()) {
+            for (evidence, evidence_meta, mtime) in files.fresh(since, scan.now.into()) {
                 let (f, meta, output_task) = if let Some(i) = indexed_rule.output_for {
                     if evidence_meta.len() == 0 { continue; }
                     let Some((primary, task)) = super::background::primary_for(rule, evidence) else { continue };
@@ -422,9 +421,9 @@ impl FileSource {
                 let worker_root = qoder_projects.filter(|base| qoder_worker_path(base, f));
                 let mut session_id = None;
                 if let Some(base) = worker_root {
-                    match qoder_agent_progress(&mut qoder_trees[rule_index], &mut self.transcripts, base, files, f, &event_by_session, observed_at, &mut recent) {
+                    match qoder_agent_progress(&mut qoder_trees[rule_index], &mut scan, base, files, f, &event_by_session) {
                         Ok(Some((id, at))) => {
-                            if at > observed_at { continue; }
+                            if at > scan.now { continue; }
                             progress_at = mtime.min(at.into());
                             session_id = Some(id);
                         }
@@ -438,8 +437,8 @@ impl FileSource {
                 }
                 let mut parsed = None;
                 if worker_root.is_none() && let Some(format) = rule.format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
-                    if need_count { recent.insert(f.clone()); }
-                    let Some(log) = self.transcripts.inspect(format, f, meta, observed_at) else {
+                    if need_count { scan.recent.insert(f.clone()); }
+                    let Some(log) = scan.logs.inspect(format, f, meta, scan.now) else {
                         self.evaluated_revision = None;
                         self.unreadable_revision = revision;
                         continue;
@@ -513,7 +512,7 @@ impl FileSource {
                 let ambiguous_end = event.qoder_turn_stop || event.qoder_failure_at == Some(event.observed_at);
                 if !working && ambiguous_end && self.previous_sessions.contains(&key)
                     && super::qoder_tree::has_unfinished_work(event, &self.working_files, &self.history.rules,
-                        &index, &mut qoder_trees, &mut self.transcripts, observed_at, &mut recent).unwrap_or(true) {
+                        &index, &mut qoder_trees, &mut scan).unwrap_or(true) {
                     ended.remove(&key);
                 } else {
                     ended.insert(key);
@@ -525,7 +524,7 @@ impl FileSource {
             let active_ids = |tool: &'static str| {
                 sessions.iter().filter_map(move |(name, id)| (name == tool).then_some(id.as_str()))
             };
-            self.transcripts.retain(&recent, now, |path, id| {
+            scan.logs.retain(&scan.recent, now, |path, id| {
                 if event_by_session.contains_key(&(agent_label(&path.to_string_lossy()), id)) {
                     index.iter().find_map(|files| files.metadata(path))
                 } else { None }

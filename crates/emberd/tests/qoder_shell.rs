@@ -100,7 +100,7 @@ fn background_shell_lifecycle() {
     #[cfg(target_os = "macos")]
     {
         let permissions = fs::metadata(&parent).unwrap().permissions();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
         write(&output, b"", DateTime::from_timestamp(42, 0).unwrap());
         let mut archived = new_source();
         let report = run(&mut archived, &soft, None);
@@ -113,7 +113,7 @@ fn background_shell_lifecycle() {
     }
     for denied in [&parent, &project] {
         let permissions = fs::metadata(denied).unwrap().permissions();
-        fs::set_permissions(denied, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(denied, fs::Permissions::from_mode(0o000)).unwrap();
         let mut recovering = new_source();
         let blocked = run(&mut recovering, &soft, None);
         fs::set_permissions(denied, permissions).unwrap();

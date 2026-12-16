@@ -5,11 +5,11 @@ use super::{
     history::{FileView, History, Rule},
     qoder_receipts::sidechain_parent,
     qoder_tree::{QoderTrees, WorkerCheck, owned_qoder_log, qoder_agent_authorized},
-    transcript::Transcripts,
+    transcript::{Format, TranscriptScan},
 };
 use crate::hooks::HookState;
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -32,7 +32,7 @@ impl ColdRecovery {
     ) -> BTreeSet<PathBuf> {
         let files = sample.outputs;
         let mut paths: BTreeSet<_> = files
-            .fresh(from, sample.now.into())
+            .fresh(from, sample.scan.now.into())
             .map(|(p, _, _)| p.clone())
             .collect();
         if !self.inventoried && files.complete() && revision.is_some() {
@@ -40,20 +40,21 @@ impl ColdRecovery {
             // Qoder creates the native output when it launches the command.
             self.pending.extend(
                 files
-                    .fresh(boot_time(), sample.now.into())
+                    .fresh(boot_time(), sample.scan.now.into())
                     .filter(|(_, _, modified)| from.is_some_and(|start| *modified < start))
                     .map(|(path, _, _)| path.clone()),
             );
             self.inventoried = !self.pending.is_empty()
                 || !paths.is_empty()
                 || files
-                    .older(sample.now.into(), sample.rule.window)
+                    .older(sample.scan.now.into(), sample.rule.window)
                     .next()
                     .is_some();
         }
         paths.extend(
             sample
-                .transcripts
+                .scan
+                .logs
                 .quiet_shell_outputs()
                 .filter(|path| files.metadata(path).is_some())
                 .map(Path::to_owned),
@@ -105,18 +106,16 @@ pub(super) struct ShellObservation {
     pub meets_cutoff: bool,
 }
 
-pub(super) struct ShellSample<'a, 'view, 'events> {
+pub(super) struct ShellSample<'a, 'view, 'logs> {
     pub known: HashMap<PathBuf, Vec<PathBuf>>,
     pub reverse_failed: bool,
     pub history: &'a History,
     pub rule: &'a Rule,
     pub primary: &'a FileView<'view>,
     pub outputs: &'a FileView<'view>,
-    pub events: &'a BTreeMap<(&'events str, &'events str), &'events HookState>,
-    pub transcripts: &'a mut Transcripts,
+    pub events: &'a BTreeMap<(&'a str, &'a str), &'a HookState>,
+    pub scan: &'a mut TranscriptScan<'logs>,
     pub trees: &'a mut QoderTrees,
-    pub recent: &'a mut HashSet<PathBuf>,
-    pub now: DateTime<Utc>,
     pub cutoff: Option<DateTime<Utc>>,
 }
 
@@ -129,7 +128,9 @@ impl ShellSample<'_, '_, '_> {
     ) -> ShellReports {
         let mut paths = recovery.candidates(self, from, revision);
         let complete = self.primary.complete() && self.outputs.complete() && revision.is_some();
-        let backoff = recovery.retry_after.is_some_and(|next| self.now < next);
+        let backoff = recovery
+            .retry_after
+            .is_some_and(|next| self.scan.now < next);
         let retrying = !recovery.pending.is_empty() && complete && !backoff;
         if retrying {
             paths.extend(recovery.pending.iter().cloned());
@@ -165,27 +166,43 @@ impl ShellSample<'_, '_, '_> {
             recovery.pending.extend(failed);
             reports.unreadable = true;
             if !backoff {
-                recovery.retry_after = Some(self.now + chrono::Duration::seconds(2));
+                recovery.retry_after = Some(self.scan.now + chrono::Duration::seconds(2));
             }
         }
         reports
     }
 
+    // Receipt hints may be stale or duplicated. Only a unique current owner counts.
+    fn resolve_owner(
+        &mut self,
+        candidates: Vec<PathBuf>,
+        output: &Path,
+        task: &str,
+    ) -> Result<Option<PathBuf>, ()> {
+        let mut owner = None;
+        for path in candidates {
+            if owner.as_ref() == Some(&path) {
+                continue;
+            }
+            let Some(log) = owned_qoder_log(self.scan, &self.rule.base, self.primary, &path)?
+            else {
+                continue;
+            };
+            if !log.owns_output_path(Format::Qoder, task, output) {
+                continue;
+            }
+            if owner.is_some() {
+                return Ok(None);
+            }
+            owner = Some(path);
+        }
+        Ok(owner)
+    }
+
     fn owner(&mut self, path: &Path, task: &str) -> Result<Option<PathBuf>, ()> {
         let mut candidates = self.known.remove(path).unwrap_or_default();
         candidates.extend(primary_for(self.rule, path).map(|(p, _)| p));
-        let mut resolve = |paths| {
-            self.transcripts.qoder_owner(
-                paths,
-                &self.rule.base,
-                self.primary,
-                path,
-                task,
-                self.now,
-                self.recent,
-            )
-        };
-        if let Some(owner) = resolve(candidates)? {
+        if let Some(owner) = self.resolve_owner(candidates, path, task)? {
             return Ok(Some(owner));
         }
         if self.reverse_failed {
@@ -197,7 +214,7 @@ impl ShellSample<'_, '_, '_> {
             .inspect_err(|_| {
                 self.reverse_failed = true;
             })?;
-        resolve(hints)
+        self.resolve_owner(hints, path, task)
     }
 
     pub fn observe(&mut self, path: &Path) -> Result<Option<ShellObservation>, ()> {
@@ -215,15 +232,7 @@ impl ShellSample<'_, '_, '_> {
             return Ok(None);
         };
         let base = &self.rule.base;
-        let Some(log) = owned_qoder_log(
-            self.transcripts,
-            base,
-            self.primary,
-            &owner,
-            self.now,
-            self.recent,
-        )?
-        else {
+        let Some(log) = owned_qoder_log(self.scan, base, self.primary, &owner)? else {
             return Ok(None);
         };
         let Some(session) = log.id().map(str::to_owned) else {
@@ -232,15 +241,7 @@ impl ShellSample<'_, '_, '_> {
         let event = self.events.get(&("Qoder", &session)).copied();
         if let Some(parent) = sidechain_parent(base, &owner) {
             let launch = log.qoder_launch_at(task);
-            let Some(main) = owned_qoder_log(
-                self.transcripts,
-                base,
-                self.primary,
-                &parent,
-                self.now,
-                self.recent,
-            )?
-            else {
+            let Some(main) = owned_qoder_log(self.scan, base, self.primary, &parent)? else {
                 return Ok(None);
             };
             // Older versions have no Agent dispatch receipt. Preserve their
@@ -257,13 +258,11 @@ impl ShellSample<'_, '_, '_> {
             if !legacy
                 && !qoder_agent_authorized(
                     self.trees,
-                    self.transcripts,
+                    self.scan,
                     base,
                     self.primary,
                     &owner,
                     WorkerCheck::Progress(event),
-                    self.now,
-                    self.recent,
                 )?
             {
                 return Ok(None);
@@ -274,33 +273,34 @@ impl ShellSample<'_, '_, '_> {
             return Ok(None);
         }
 
-        let Some(log) = self.transcripts.cached(&owner) else {
+        let Some(log) = self.scan.logs.cached(&owner) else {
             return Ok(None);
         };
         let Some(shell) = log.qoder_shell(task) else {
             return Ok(None);
         };
         let modified: DateTime<Utc> = meta.modified().map_err(|_| ())?.into();
-        let age = self.now.signed_duration_since(modified);
+        let now = self.scan.now;
+        let age = now.signed_duration_since(modified);
         let in_window = age.to_std().is_ok_and(|age| age <= self.rule.window)
             || (age < chrono::Duration::zero() && age >= -chrono::Duration::microseconds(1));
         let progress = self.cutoff.is_none_or(|cutoff| modified >= cutoff);
         let hook_heartbeat =
             event.is_some_and(|e| e.active && self.cutoff.is_some_and(|c| e.observed_at < c));
         let writing = meta.len() > 0
-            && modified <= self.now + chrono::Duration::microseconds(1)
+            && modified <= now + chrono::Duration::microseconds(1)
             && (in_window || (hook_heartbeat && progress));
         let meets_cutoff = if writing && progress {
             true
         } else if let Some(process) = &shell.process
-            && process.running(self.now)
+            && process.running(now)
         {
             // Process existence is not new progress on battery. Writing
             // nonempty output or moving into background starts the window.
             let last = shell
                 .backgrounded
                 .into_iter()
-                .chain((meta.len() > 0 && modified <= self.now).then_some(modified))
+                .chain((meta.len() > 0 && modified <= now).then_some(modified))
                 .max();
             self.cutoff.is_none_or(|c| last.is_some_and(|t| t >= c))
         } else if writing {
