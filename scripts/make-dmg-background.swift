@@ -51,10 +51,10 @@ let hintStyle: [NSAttributedString.Key: Any] = [
     .font: NSFont.systemFont(ofSize: 13),
     .foregroundColor: NSColor(calibratedRed: 0.28, green: 0.34, blue: 0.41, alpha: 1)
 ]
-drawCentered("此测试版未经 Apple 公证。若 macOS 无法验证 Ember，请点「完成」。", atY: 147, style: hintStyle)
-drawCentered("确认下载来源可信后，前往「系统设置 → 隐私与安全性 → 仍要打开」。", atY: 127, style: hintStyle)
-drawCentered("Apple hasn’t notarized this beta. If macOS can’t verify Ember, click Done.", atY: 99, style: hintStyle)
-drawCentered("If you trust the source, choose System Settings → Privacy & Security → Open Anyway.", atY: 79, style: hintStyle)
+drawCentered("首次打开 Ember 时，如遇开发者验证提示，请点「完成」。", atY: 147, style: hintStyle)
+drawCentered("确认安装包来源可信后，在「系统设置 → 隐私与安全性」中点「仍要打开」。", atY: 127, style: hintStyle)
+drawCentered("If macOS shows a developer verification alert on first launch, click Done.", atY: 99, style: hintStyle)
+drawCentered("If you trust the download, go to System Settings → Privacy & Security → Open Anyway.", atY: 79, style: hintStyle)
 drawCentered("github.com/usongon/ember", atY: 51, style: [
     .font: NSFont.systemFont(ofSize: 12, weight: .medium),
     .foregroundColor: NSColor(calibratedRed: 0.30, green: 0.40, blue: 0.55, alpha: 1),
