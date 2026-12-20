@@ -1,7 +1,7 @@
 //! Native background shell output for Claude Code, Qoder and WorkBuddy CLI.
 //! Only the file's metadata is used. Never follow a path supplied in a message.
 use super::history::Rule;
-use super::transcript::Format;
+use super::transcript::{Format, ScheduledWait};
 use crate::config::FileRule;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -244,6 +244,7 @@ impl<'a> AgentLaunch<'a> {
 #[derive(Default)]
 pub(super) struct CliTasks {
     pub calls: HashMap<String, NativeCall>,
+    pub waits: HashMap<String, ScheduledWait>,
     pub qoder_agents: HashMap<String, QoderAgent>,
     pub qoder_recorded_dispatch: bool,
     stopped_qoder_tasks: HashMap<String, HashSet<String>>,

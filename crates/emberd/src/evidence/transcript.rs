@@ -1,8 +1,9 @@
 //! Read turn boundaries and chat identities without retaining messages or tool output.
+use super::antigravity::{self, Action};
 use crate::hooks::HookState;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, de};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -87,28 +88,38 @@ struct QueuedNotification<'a> {
     origin: Option<Origin<'a>>,
 }
 
-// Both windows start at launch. A scheduled wait includes a little time for
-// Codex to flush its result, but a lost result must never hold indefinitely.
+// All windows start at launch. Allow a little time to flush a wake-up
+// result, but a lost notification must never hold indefinitely.
 const CODEX_CALL_WINDOW: Duration = Duration::from_secs(600);
-const CODEX_WAKE_BUFFER: Duration = Duration::from_secs(30);
-pub(super) const CODEX_SLEEP_LIMIT: Duration = Duration::from_secs(3_600);
+const WAKE_BUFFER: Duration = Duration::from_secs(30);
+pub(super) const SCHEDULED_WAIT_LIMIT: Duration = Duration::from_secs(3_600);
 
 enum CodexCall {
     Tool(SystemTime),
     Sleep(CodexWait),
 }
 
-struct CodexWait {
+pub(super) struct ScheduledWait {
     start: SystemTime,
     window: Duration,
+}
+
+impl ScheduledWait {
+    pub fn new(start: SystemTime, duration: Duration) -> Self {
+        Self { start, window: duration.saturating_add(WAKE_BUFFER).min(SCHEDULED_WAIT_LIMIT) }
+    }
+
+    fn pending(&self, now: SystemTime) -> bool {
+        now.duration_since(self.start).is_ok_and(|age| age <= self.window)
+    }
+}
+
+struct CodexWait {
+    timer: ScheduledWait,
     turn: Option<String>,
 }
 
 impl CodexWait {
-    fn pending(&self, now: SystemTime) -> bool {
-        now.duration_since(self.start).is_ok_and(|age| age <= self.window)
-    }
-
     fn different_turn(&self, hook: &HookState) -> bool {
         matches!((&self.turn, &hook.turn_id), (Some(a), Some(b)) if a != b)
     }
@@ -118,9 +129,9 @@ impl CodexWait {
     fn replaced_by(&self, hook: &HookState) -> bool {
         if !hook.active { return false; }
         if self.turn.is_none() || hook.turn_id.is_none() {
-            return hook.codex_boundary_at.is_some_and(|at| SystemTime::from(at) > self.start);
+            return hook.codex_boundary_at.is_some_and(|at| SystemTime::from(at) > self.timer.start);
         }
-        self.different_turn(hook) && SystemTime::from(hook.observed_at) >= self.start
+        self.different_turn(hook) && SystemTime::from(hook.observed_at) >= self.timer.start
     }
 }
 
@@ -151,7 +162,7 @@ struct CodexPayload<'a> {
 }
 
 impl CodexPayload<'_> {
-    fn sleep_window(&self) -> Option<Duration> {
+    fn sleep_duration(&self) -> Option<Duration> {
         if (self.kind, self.namespace, self.name) != (Some("function_call"), Some("clock"), Some("sleep")) {
             return None;
         }
@@ -161,7 +172,7 @@ impl CodexPayload<'_> {
         struct Sleep { duration_ms: u64 }
         let args: String = serde_json::from_str(self.arguments?.get()).ok()?;
         let Sleep { duration_ms } = serde_json::from_str(&args).ok()?;
-        (duration_ms > 0).then(|| (Duration::from_millis(duration_ms) + CODEX_WAKE_BUFFER).min(CODEX_SLEEP_LIMIT))
+        (duration_ms > 0).then(|| Duration::from_millis(duration_ms))
     }
 }
 
@@ -271,10 +282,12 @@ struct AntigravityRecord<'a> {
     source: Option<&'a str>,
     status: Option<&'a str>,
     step_index: Option<u64>,
+    created_at: Option<serde_json::Value>,
     timestamp: Option<serde_json::Value>,
     // May contain JSON escapes. Discard message text after processing this row.
     content: Option<String>,
-    tool_calls: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(borrow)]
+    tool_calls: Option<Vec<&'a serde_json::value::RawValue>>,
 }
 
 fn antigravity_id(path: &Path) -> Option<&str> {
@@ -307,6 +320,7 @@ pub(super) struct Transcript {
     // Older tasks can keep a planner reply open, but their output cannot
     // renew a later turn that is waiting for input or approval.
     pending_tasks: HashMap<String, bool>,
+    schedules: VecDeque<Option<Duration>>,
     cli_tasks: super::cli_tasks::CliTasks,
     qoder_parent_closed: bool,
     qoder_child_origin: Option<Boundary>,
@@ -360,11 +374,23 @@ impl Transcript {
         !matches!(self.activity, Activity::Finished | Activity::MetadataOnly)
     }
 
+    pub fn waiting(&self, now: SystemTime, hook: Option<&HookState>) -> bool {
+        let stop = hook.and_then(|event| match event.tool.as_str() {
+            "antigravity" if !event.active => Some(event.observed_at),
+            _ => None,
+        }).map(SystemTime::from);
+        self.cli_tasks.waits.values().any(|wait| wait.pending(now) && Some(wait.start) > stop)
+    }
+
+    pub fn guards_wait(&self, now: DateTime<Utc>, stop: DateTime<Utc>) -> bool {
+        self.cli_tasks.waits.values().any(|wait| wait.start <= stop.into() && wait.pending(now.into()))
+    }
+
     pub fn codex_call_pending(&self, now: SystemTime, hook: Option<&HookState>, allow_ordinary: bool) -> bool {
         self.activity == Activity::Working && self.codex_calls.values().any(|call| match call {
             CodexCall::Tool(start) => allow_ordinary
                 && now.duration_since(*start).is_ok_and(|age| age <= CODEX_CALL_WINDOW),
-            CodexCall::Sleep(wait) => wait.pending(now) && !hook.is_some_and(|h| wait.replaced_by(h)),
+            CodexCall::Sleep(wait) => wait.timer.pending(now) && !hook.is_some_and(|h| wait.replaced_by(h)),
         })
     }
 
@@ -374,7 +400,7 @@ impl Transcript {
         if !hook.active && self.supersedes(hook) { return false; }
         self.codex_calls.values().any(|call| {
             let CodexCall::Sleep(wait) = call else { return false };
-            wait.pending(now) && (!hook.active || wait.replaced_by(hook))
+            wait.timer.pending(now) && (!hook.active || wait.replaced_by(hook))
         })
     }
 
@@ -395,9 +421,9 @@ impl Transcript {
                     undated.insert(id.to_owned());
                     return;
                 };
-                self.codex_calls.entry(id.to_owned()).or_insert_with(|| match payload.sleep_window() {
-                    Some(window) => CodexCall::Sleep(CodexWait {
-                        start, window, turn: current.or(payload.turn_id).map(str::to_owned),
+                self.codex_calls.entry(id.to_owned()).or_insert_with(|| match payload.sleep_duration() {
+                    Some(duration) => CodexCall::Sleep(CodexWait {
+                        timer: ScheduledWait::new(start, duration), turn: current.or(payload.turn_id).map(str::to_owned),
                     }),
                     None => CodexCall::Tool(start),
                 });
@@ -565,7 +591,7 @@ impl Transcript {
             // task_started was undated on a cold read.
             if hook.tool == "codex" && self.codex_calls.values().any(|call| {
                 matches!(call, CodexCall::Sleep(wait) if wait.different_turn(hook)
-                    && wait.start > hook.observed_at.into() && Some(wait.start) <= self.scanned_at.map(Into::into))
+                    && wait.timer.start > hook.observed_at.into() && Some(wait.timer.start) <= self.scanned_at.map(Into::into))
             }) {
                 return true;
             }
@@ -589,12 +615,16 @@ impl Transcript {
 
     fn observe_antigravity(&mut self, row: AntigravityRecord<'_>) {
         let content = row.content.as_deref().unwrap_or_default();
+        let timestamp = row.created_at.as_ref().or(row.timestamp.as_ref());
+        if matches!(row.kind, "PLANNER_RESPONSE" | "USER_INPUT" | "ERROR_MESSAGE") {
+            self.schedules.clear();
+        }
         match (row.source, row.kind, row.status) {
             (Some("USER_EXPLICIT") | None, "USER_INPUT", Some("DONE") | None) => {
                 // Another prompt can arrive while a previously launched command is still running.
                 self.pending_tasks.values_mut().for_each(|current| *current = false);
                 self.activity = Activity::Working;
-                self.start = Some(self.boundary(row.timestamp.as_ref(), None));
+                self.start = Some(self.boundary(timestamp, None));
                 self.end = None;
             }
             (Some("SYSTEM_SDK"), "SYSTEM_MESSAGE", _) | (Some("SYSTEM"), "CHECKPOINT", _) => {
@@ -612,7 +642,9 @@ impl Transcript {
                     .find_map(|field| field.strip_prefix("sender="))
                     .filter(|id| !id.is_empty());
                 if let Some(sender) = sender {
-                    self.pending_tasks.remove(self.antigravity_task(sender).unwrap_or(sender));
+                    let task = self.antigravity_task(sender).unwrap_or(sender);
+                    self.pending_tasks.remove(task);
+                    self.cli_tasks.waits.remove(task);
                     // The launch envelope identifies a worker's parent. Later replies can
                     // come from children or peers and must never change that relationship.
                     if matches!(self.activity, Activity::Unknown | Activity::MetadataOnly)
@@ -627,12 +659,15 @@ impl Transcript {
                 self.activity = Activity::Working;
             }
             (Some("MODEL"), "GENERIC", Some("RUNNING")) => {
-                // The launch row can quote a command before its native receipt.
-                let receipt = content.lines().rev().find_map(|line| {
-                    line.trim().strip_prefix("Tool is running as a background task with task id: ")
-                        .and_then(|rest| rest.split_ascii_whitespace().next())
-                });
-                if let Some(id) = receipt.or_else(|| content.split_once("task id:")
+                let receipt = antigravity::receipt(content);
+                if let Some((id, true)) = receipt
+                    && let Some(Some(duration)) = self.schedules.pop_front()
+                    && id.contains('/')
+                    && let Some(task) = self.antigravity_task(id)
+                    && let Some(start) = row_time(timestamp)
+                {
+                    self.cli_tasks.waits.insert(task.to_owned(), ScheduledWait::new(start.into(), duration));
+                } else if let Some(id) = receipt.map(|(id, _)| id).or_else(|| content.split_once("task id:")
                     .and_then(|(_, rest)| rest.split_ascii_whitespace().next())) {
                     let task = self.antigravity_task(id);
                     let current = self.pending_tasks.entry(task.unwrap_or(id).to_owned()).or_default();
@@ -642,13 +677,24 @@ impl Transcript {
             }
             (Some("MODEL"), "PLANNER_RESPONSE", Some("CANCELED")) => {
                 self.pending_tasks.clear();
+                self.cli_tasks.waits.clear();
                 self.activity = Activity::Finished;
-                self.end = Some(self.boundary(row.timestamp.as_ref(), None));
+                self.end = Some(self.boundary(timestamp, None));
             }
             (Some("MODEL"), "PLANNER_RESPONSE", Some("DONE")) => {
-                self.activity = if row.tool_calls.is_some_and(|calls| !calls.is_empty())
-                    || !self.pending_tasks.is_empty()
-                {
+                let calls = row.tool_calls.unwrap_or_default();
+                for action in calls.iter().filter_map(|raw| antigravity::action(raw)) {
+                    match action {
+                        Action::Schedule(duration) => self.schedules.push_back(duration),
+                        Action::Kill(id) => {
+                            if let Some(task) = self.antigravity_task(id) {
+                                self.cli_tasks.waits.remove(task);
+                                self.pending_tasks.remove(task);
+                            }
+                        }
+                    }
+                }
+                self.activity = if !calls.is_empty() || !self.pending_tasks.is_empty() {
                     Activity::Working
                 } else {
                     Activity::Finished

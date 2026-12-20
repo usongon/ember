@@ -4,7 +4,7 @@ use crate::evidence::{EvidenceSource, SourceReport};
 use crate::hooks::HookState;
 use super::qoder_tree::{QoderTrees, qoder_agent_progress, qoder_pending_stop, qoder_worker_path};
 use super::history::{FileIndex, History, Rule, WorkingFiles};
-use super::transcript::{CODEX_SLEEP_LIMIT, Format, Transcript, Transcripts};
+use super::transcript::{SCHEDULED_WAIT_LIMIT, Format, Transcript, Transcripts};
 use chrono::{DateTime, Utc};
 use ember_proto::Reason;
 use std::collections::{BTreeMap, BTreeSet};
@@ -219,7 +219,8 @@ fn needs_stop<'a>(transcripts: &mut Transcripts, sources: impl Iterator<Item = (
         let path = rule.base.join(&stop.session_id).join(".system_generated/logs/transcript.jsonl");
         files.metadata(&path).is_some_and(|meta| {
             transcripts.inspect(Format::Antigravity, &path, meta, now).is_none_or(|log| {
-                log.id() == Some(stop.session_id.as_str()) && log.has_current_tasks() && !log.supersedes(stop)
+                log.id() == Some(stop.session_id.as_str())
+                    && (log.guards_wait(now, stop.observed_at) || (log.has_current_tasks() && !log.supersedes(stop)))
             })
         })
     })
@@ -228,7 +229,7 @@ fn needs_stop<'a>(transcripts: &mut Transcripts, sources: impl Iterator<Item = (
 fn codex_needs_stop<'a>(transcripts: &mut Transcripts, indexes: impl Iterator<Item = &'a FileIndex>,
                         ready: bool, stop: &HookState, now: DateTime<Utc>) -> bool {
     let at = SystemTime::from(now);
-    if at.duration_since(stop.observed_at.into()).is_ok_and(|age| age > CODEX_SLEEP_LIMIT) {
+    if at.duration_since(stop.observed_at.into()).is_ok_and(|age| age > SCHEDULED_WAIT_LIMIT) {
         return false;
     }
     // A file may disappear during rotation. Only a complete, matching
@@ -236,7 +237,7 @@ fn codex_needs_stop<'a>(transcripts: &mut Transcripts, indexes: impl Iterator<It
     let mut matched = false;
     for files in indexes {
         if !ready || !files.complete { return true; }
-        for (path, meta, _) in files.fresh(at, CODEX_SLEEP_LIMIT) {
+        for (path, meta, _) in files.fresh(at, SCHEDULED_WAIT_LIMIT) {
             if !path.extension().is_some_and(|ext| ext == "jsonl") { continue; }
             let Some(log) = transcripts.inspect(Format::Codex, path, meta, now) else { continue };
             if log.id() != Some(stop.session_id.as_str()) { continue; }
@@ -281,7 +282,7 @@ impl ActivityWindow<'_> {
     fn search_since(&self, rule: &Rule, hook_window: Option<Duration>) -> Option<SystemTime> {
         // Look back far enough to recover outstanding timers after a restart.
         let extra = match rule.format {
-            Some(Format::Codex) => CODEX_SLEEP_LIMIT,
+            Some(Format::Codex | Format::Antigravity) if rule.output_for.is_none() => SCHEDULED_WAIT_LIMIT,
             _ => hook_window.unwrap_or_default(),
         };
         self.now.checked_sub(rule.window.max(extra))
@@ -373,7 +374,7 @@ impl FileSource {
             let hook_window = progress_since.filter(|_| indexed_rule.output_for.is_some()
                 && stale_hook_labels.contains(agent_label(&rule.base.to_string_lossy())))
                 .and_then(|since| (now - since).to_std().ok());
-            let since = window.search_since(rule, hook_window);
+            let since = window.search_since(indexed_rule, hook_window);
             if let Some(i) = indexed_rule.output_for.filter(|_| rule.format == Some(Format::Qoder)) {
                 let mut sample = super::qoder_shell::ShellSample {
                     known: scan.logs.known_qoder_owners(), reverse_failed: false,
@@ -452,14 +453,21 @@ impl FileSource {
                 let session = session_id.unwrap_or_else(|| f.to_string_lossy().into_owned());
                 let key = (name, session);
                 let hook = event_by_session.get(&(key.0.as_str(), key.1.as_str())).copied();
-                let (fresh, has_progress) = window.freshness(rule, progress_at, parsed, hook);
+                // A confirmed timer has its own lifetime, independent of the
+                // foreground reply, file writes and the hook heartbeat.
+                let waiting = output_task.is_none() && parsed.is_some_and(|log| log.waiting(window.now, hook));
+                let (fresh, has_progress) = if waiting { (true, true) } else {
+                    window.freshness(rule, progress_at, parsed, hook)
+                };
                 // Stale companion output can still renew a current hook. An
                 // expired primary outside its own window cannot override one.
                 if !fresh && !output_progress { continue; }
                 let mut remember_file = || {
                     working_files.insert((rule_index, evidence.clone()), output_task.map(|_| f.clone()));
                 };
-                if worker_root.is_none() && let Some(event) = hook {
+                if waiting {
+                    renewed_hooks.insert(key.clone());
+                } else if worker_root.is_none() && let Some(event) = hook {
                     if let Some(log) = parsed {
                         if log.supersedes(event) { self.superseded.insert(key.clone(), event.observed_at); }
                         if !self.superseded.contains_key(&key) {
@@ -474,7 +482,7 @@ impl FileSource {
                         continue;
                     }
                 }
-                if !fresh || (!output_progress && parsed.is_some_and(|log| !log.active())) { continue; }
+                if !fresh || (!waiting && !output_progress && parsed.is_some_and(|log| !log.active())) { continue; }
                 if !has_progress {
                     self.cutoff_excluded |= self.previous_sessions.contains(&key);
                     continue;
