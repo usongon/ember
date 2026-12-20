@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, de};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -354,6 +354,16 @@ impl QoderFailure {
 
 fn row_time(timestamp: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
     timestamp?.as_str()?.parse().ok()
+}
+
+// An in-place rewrite can grow a log while moving the previous cursor
+// inside a JSON record. Accept a separator on either side because the
+// previous last record may have been complete without a trailing newline.
+fn at_line_boundary(file: &File, offset: u64) -> io::Result<bool> {
+    if offset == 0 { return Ok(true); }
+    let mut edge = [0; 2];
+    file.read_exact_at(&mut edge, offset - 1)?;
+    Ok(edge.contains(&b'\n'))
 }
 
 impl Transcript {
@@ -1014,7 +1024,7 @@ impl Transcript {
         if !opened.is_file() || opened.ino() != meta.ino() || opened.dev() != meta.dev() {
             return Err(io::Error::other("transcript replaced during indexing"));
         }
-        if self.inode != meta.ino() || size <= self.size {
+        if self.inode != meta.ino() || size <= self.size || !at_line_boundary(&file, self.offset)? {
             let failure = self.qoder_failure.as_ref().map(|f| f.at);
             *self = Self::default();
             self.qoder_failure = failure.map(QoderFailure::new);

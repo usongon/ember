@@ -321,3 +321,30 @@ fn monitor_requires_a_paired_successful_nonpersistent_receipt_and_is_capped() {
         assert!(!s.working(600, &[]), "{path}");
     }
 }
+
+#[test]
+fn a_longer_rewritten_notification_cannot_leave_a_monitor_running() {
+    use std::io::Write;
+
+    let mut s = Session::new("qoder");
+    s.write(&monitor(s.start));
+    assert!(s.working(600, &[]));
+    let notification = |event| {
+        let content = format!(
+            "<task-notification><task-id>b12345678</task-id><event>{event}</event></task-notification>"
+        );
+        json!({"type":"user","sessionId":"chat","origin":{"kind":"task-notification"},
+               "message":{"content":content}})
+    };
+    let original = fs::read_to_string(&s.path).unwrap();
+    let mut log = fs::OpenOptions::new().append(true).open(&s.path).unwrap();
+    writeln!(log, "{}", notification("still running")).unwrap();
+    log.set_modified((s.start + Duration::seconds(1)).into()).unwrap();
+    assert!(s.working(601, &[]));
+
+    // Same inode, but the previous cursor is now in the middle of a row.
+    let end = notification("[Monitor expired after 25m, 1 event delivered.]");
+    fs::write(&s.path, format!("{original}{end}\n")).unwrap();
+    log.set_modified((s.start + Duration::seconds(2)).into()).unwrap();
+    assert!(!s.working(602, &[]));
+}
