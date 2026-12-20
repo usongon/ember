@@ -375,7 +375,10 @@ impl Transcript {
     }
 
     pub fn waiting(&self, now: SystemTime, hook: Option<&HookState>) -> bool {
+        if self.cli_tasks.waits.is_empty() { return false; }
         let stop = hook.and_then(|event| match event.tool.as_str() {
+            // A normal Qoder Stop ends the reply, not a background Monitor.
+            "qoder" => self.qoder_fence(event),
             "antigravity" if !event.active => Some(event.observed_at),
             _ => None,
         }).map(SystemTime::from);
@@ -920,6 +923,7 @@ impl Transcript {
                             self.end = None;
                             self.pending_tasks.clear();
                             self.cli_tasks.qoder_paths.clear();
+                            self.cli_tasks.waits.clear();
                             self.cli_tasks.calls.clear();
                         }
                         self.activity = Activity::Working;
@@ -940,6 +944,7 @@ impl Transcript {
                         self.end = Some(self.boundary(row.timestamp.as_ref(), None));
                         if format == Format::Qoder {
                             self.qoder_parent_closed = true;
+                            self.cli_tasks.waits.clear();
                             self.cli_tasks.clear_qoder_agents();
                         }
                         self.pending_tasks.clear();
@@ -949,6 +954,7 @@ impl Transcript {
                             || (format == Format::Qoder && row.status == Some("cancelled")))
                         && let Some(id) = row.task_id => {
                             self.pending_tasks.remove(id);
+                            self.cli_tasks.waits.remove(id);
                             if format == Format::Qoder { self.cli_tasks.retire_qoder_agent(Some(id), None); }
                     }
                     "active-leaf"
@@ -1049,6 +1055,7 @@ impl Transcript {
             self.pending_tasks.clear();
             self.cli_tasks.calls.clear();
             self.cli_tasks.qoder_paths.clear();
+            self.cli_tasks.waits.clear();
             self.cli_tasks.clear_qoder_agents();
         } else if format == Format::Qoder {
             self.cli_tasks.resolve_stopped_tasks(path, now);

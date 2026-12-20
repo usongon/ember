@@ -282,7 +282,7 @@ impl ActivityWindow<'_> {
     fn search_since(&self, rule: &Rule, hook_window: Option<Duration>) -> Option<SystemTime> {
         // Look back far enough to recover outstanding timers after a restart.
         let extra = match rule.format {
-            Some(Format::Codex | Format::Antigravity) if rule.output_for.is_none() => SCHEDULED_WAIT_LIMIT,
+            Some(Format::Codex | Format::Antigravity | Format::Qoder) if rule.output_for.is_none() => SCHEDULED_WAIT_LIMIT,
             _ => hook_window.unwrap_or_default(),
         };
         self.now.checked_sub(rule.window.max(extra))
@@ -418,8 +418,13 @@ impl FileSource {
                 let mut progress_at = mtime;
                 let name = agent_label(&f.display().to_string()).to_string();
                 let worker_root = qoder_projects.filter(|base| qoder_worker_path(base, f));
+                let timer_only = output_task.is_none()
+                    && matches!(rule.format, Some(Format::Qoder | Format::Antigravity))
+                    && window.now.duration_since(mtime).is_ok_and(|age| age > rule.window);
                 let mut session_id = None;
                 if let Some(base) = worker_root {
+                    // Only the primary transcript can own a scheduled Monitor.
+                    if timer_only { continue; }
                     match qoder_agent_progress(&mut qoder_trees[rule_index], &mut scan, base, files, f, &event_by_session) {
                         Ok(Some((id, at))) => {
                             if at > scan.now { continue; }
@@ -438,6 +443,9 @@ impl FileSource {
                 if worker_root.is_none() && let Some(format) = rule.format.filter(|_| f.extension().is_some_and(|ext| ext == "jsonl")) {
                     if need_count { scan.recent.insert(f.clone()); }
                     let Some(log) = scan.logs.inspect(format, f, meta, scan.now) else {
+                        // Cold timer discovery is best effort. An unrelated archive
+                        // must not block sleep. Keep checking a known active owner.
+                        if timer_only && !self.working_files.contains_key(&(rule_index, f.clone())) { continue; }
                         self.evaluated_revision = None;
                         self.unreadable_revision = revision;
                         continue;

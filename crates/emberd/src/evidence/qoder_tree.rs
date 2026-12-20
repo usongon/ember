@@ -199,7 +199,7 @@ pub(super) fn qoder_pending_stop(
         }
         if log
             .qoder_fence(stop)
-            .is_some_and(|t| log.has_guarded_qoder_agents(t))
+            .is_some_and(|t| log.has_guarded_qoder_agents(t) || log.guards_wait(now, t))
         {
             return Ok(true);
         }

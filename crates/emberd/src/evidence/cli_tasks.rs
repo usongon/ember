@@ -149,6 +149,19 @@ struct TerminalNotification<'a> {
     task: Option<&'a str>,
     agent: Option<&'a str>,
     failed: bool,
+    monitor_expired: bool,
+}
+
+// A Monitor timeout has no status. Only accept the event itself, directly
+// after the scalar header and optional summary, never text quoted inside it.
+fn monitor_expired(mut fields: &str) -> bool {
+    if let Some(summary) = fields.strip_prefix("<summary>") {
+        let Some((_, rest)) = summary.split_once("</summary>") else { return false };
+        fields = rest.trim_start();
+    }
+    fields.strip_prefix("<event>[Monitor expired ")
+        .and_then(|body| body.split_once("</event>"))
+        .is_some_and(|(body, rest)| !body.contains('<') && rest.trim() == "</task-notification>")
 }
 
 fn terminal_notification(text: &str, format: Format) -> Option<TerminalNotification<'_>> {
@@ -161,7 +174,9 @@ fn terminal_notification(text: &str, format: Format) -> Option<TerminalNotificat
     let (mut task, mut agent, mut status) = (None, None, None);
     while !fields.is_empty() {
         let (tag, rest) = fields.strip_prefix('<')?.split_once('>')?;
-        if matches!(tag, "summary" | "result" | "/task-notification") {
+        if matches!(tag, "summary" | "result" | "/task-notification")
+            || (format == Format::Qoder && tag == "event")
+        {
             break;
         }
         let (value, close) = rest.split_once("</")?;
@@ -179,11 +194,11 @@ fn terminal_notification(text: &str, format: Format) -> Option<TerminalNotificat
             return None;
         }
     }
-    matches!(
-        status?,
-        "completed" | "failed" | "stopped" | "killed" | "cancelled"
-    )
-    .then_some(TerminalNotification { task, agent, failed: status == Some("failed") })
+    let expired = status.is_none() && format == Format::Qoder && monitor_expired(fields);
+    let terminal = matches!(status, Some("completed" | "failed" | "stopped" | "killed" | "cancelled"));
+    (expired || terminal).then_some(TerminalNotification {
+        task, agent, failed: status == Some("failed"), monitor_expired: expired,
+    })
 }
 
 pub(super) fn shell_task_id(id: &str) -> bool {
@@ -215,8 +230,17 @@ struct Launch<'a> {
     #[serde(borrow)]
     pid: Option<&'a RawValue>,
     process_started: Option<bool>,
-    #[serde(rename = "task_id")]
+    #[serde(rename = "task_id", alias = "stopped_task_id")]
     stopped_task_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitorLaunch<'a> {
+    task_id: &'a str,
+    timeout_ms: u64,
+    #[serde(default)]
+    persistent: bool,
 }
 
 #[derive(Deserialize)]
@@ -332,6 +356,7 @@ pub(super) fn qoder_work_row(kind: &str, content: Option<&RawValue>) -> bool {
 pub(super) enum NativeCall {
     Shell(Option<DateTime<Utc>>),
     Agent(Option<DateTime<Utc>>),
+    Monitor(Option<DateTime<Utc>>),
     Stop,
 }
 
@@ -418,6 +443,10 @@ impl CliTasks {
         let mut failed_launch = None;
         let mut retire = |text: &str| {
             if let Some(end) = terminal_notification(text, format) {
+                if let Some(task) = end.task {
+                    self.waits.remove(task);
+                }
+                if end.monitor_expired { return; }
                 if let Some(task) = end.task {
                     tasks.remove(task);
                     self.qoder_paths.remove(task);
@@ -547,6 +576,9 @@ impl CliTasks {
                             Some("Agent") if format == Format::Qoder && !id.is_empty() => {
                                 NativeCall::Agent(time)
                             }
+                            Some("Monitor") if format == Format::Qoder && !id.is_empty() => {
+                                NativeCall::Monitor(time)
+                            }
                             Some("TaskStop") => NativeCall::Stop,
                             _ => {
                                 self.calls.remove(id);
@@ -569,6 +601,16 @@ impl CliTasks {
                     let Some(raw) = receipts.get(index) else {
                         continue;
                     };
+                    if let NativeCall::Monitor(invoked) = action {
+                        if let Some(start) = invoked.or(time)
+                            && let Ok(launch) = serde_json::from_str::<MonitorLaunch>(raw.get())
+                            && shell_task_id(launch.task_id) && !launch.persistent && launch.timeout_ms > 0
+                        {
+                            let duration = std::time::Duration::from_millis(launch.timeout_ms);
+                            self.waits.insert(launch.task_id.to_owned(), ScheduledWait::new(start.into(), duration));
+                        }
+                        continue;
+                    }
                     if let NativeCall::Agent(_) = action {
                         if let Some((agent_id, task_id)) = serde_json::from_str::<AgentLaunch>(raw.get())
                             .ok().and_then(AgentLaunch::identity)
@@ -592,6 +634,7 @@ impl CliTasks {
                         if let Some(task) = launch.stopped_task_id {
                             tasks.remove(task);
                             self.qoder_paths.remove(task);
+                            self.waits.remove(task);
                             if format == Format::Qoder {
                                 #[derive(Deserialize)]
                                 struct StopAgent<'a> {
