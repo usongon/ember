@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "ember-helper"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "ember-proto",
  "serde_json",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "ember-proto"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "chrono",
  "serde",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "emberd"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "chrono",
  "ember-proto",

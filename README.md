@@ -2,7 +2,7 @@
 
 Ember is a macOS menu bar app for long-running Claude Code and OpenAI Codex tasks. Start a job and step away. Ember detects activity from your coding tools, keeps your Mac awake while they work, and releases its hold when the work ends. On a MacBook, you can also let a job continue with the lid closed.
 
-**[Download Ember for Apple silicon](https://github.com/usongon/ember/releases/download/v0.0.4.beta/Ember-0.0.4.beta.dmg)** · macOS 13 or later · [Release notes](https://github.com/usongon/ember/releases/tag/v0.0.4.beta) · [简体中文](README.zh-CN.md)
+**[Download Ember for Apple silicon](https://github.com/usongon/ember/releases/download/v0.0.5.beta/Ember-0.0.5.beta.dmg)** · macOS 13 or later · [Release notes](https://github.com/usongon/ember/releases/tag/v0.0.5.beta) · [简体中文](README.zh-CN.md)
 
 ![Ember’s menu bar panel showing an active Codex session and permission to close the lid](assets/screenshots/menu-en.png)
 
@@ -13,6 +13,7 @@ Ember’s menus and settings follow your macOS language preference. To choose En
 1. Open the DMG, drag **Ember** into **Applications**, and launch it from there.
 2. Click the menu bar icon and choose **Enable background service…**. macOS asks for administrator permission to install the helper that manages sleep.
 3. Leave **Automatic** selected and start a task. Click the icon to see which tools are active.
+4. To show the icon after you sign in, enable **Settings → Open Ember at login**. The background service starts independently.
 
 This beta hasn’t been notarized by Apple. If macOS says it could not verify Ember and you trust the copy you downloaded from this project’s release page, click **Done**, then go to **System Settings → Privacy & Security → Open Anyway**. [Apple’s instructions](https://support.apple.com/en-us/102445)
 
@@ -26,7 +27,9 @@ In Qoder, the main conversation can finish a reply while a subagent or a backgro
 
 For Codex, Ember follows conversation and worker logs, including older chats resumed in the desktop app. When an ordinary tool call is waiting for a result without a hook, Ember can keep the Mac awake for up to 10 minutes from the start of the call. On battery with the lid closed, the normal activity limits apply to these calls.
 
-When Codex schedules a wait with `clock.sleep` in persistent mode, Ember covers the planned wait even on battery with the lid closed. It allows 30 seconds for the result to arrive, with a total limit of one hour per wait. This extra protection ends as soon as the call returns or the turn ends. Low-battery and thermal protection still apply.
+Ember can also recognize a quiet wait with a deadline. This covers Codex `clock.sleep`, one-time Antigravity `schedule` timers, and Qoder `Monitor` tasks with a timeout. A Monitor can continue after Qoder finishes its reply. Recurring schedules and persistent monitors get no extra time.
+
+These waits count as progress even on battery with the lid closed. Ember allows 30 seconds for the result to arrive, with a total limit of one hour per wait. A completion or cancellation ends the extra protection early. Low-battery and thermal protection still apply.
 
 For QwenWork, Ember watches the local SDK log. If a task stays silent, a job you control can send its own heartbeat with `ember lease`, or you can choose **Stay awake for one hour** in the menu.
 
@@ -58,7 +61,7 @@ To allow ten minutes between progress signals on closed-lid battery power, run `
 
 - To update, right-click the icon, choose **Quit Menu Bar**, then replace Ember in Applications. Launch the new copy and authorize the background service update if prompted. Your preferences carry over.
 - To let your Mac sleep, choose **Allow sleep**. Quitting the menu bar app leaves the background service running.
-- To remove the background service, open Settings and choose **Background service → Remove background service**.
+- To remove the background service, open Settings and choose **Background service → Remove background service**. This also turns off **Open Ember at login**.
 
 ## Command line
 
@@ -72,7 +75,7 @@ ember integrate codex          # Connect Codex (also accepts qoder or antigravit
 ember integrate codex --remove # Disconnect Codex
 ```
 
-Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build the [published beta](https://github.com/usongon/ember/tree/v0.0.4.beta) from source, check out its tag and run `./scripts/build-dmg.sh` on a Mac with Rust and Xcode 26 or later. The DMG is written to `dist/`.
+Custom detection rules live in `~/Library/Application Support/ember/config.toml`. To build the [published beta](https://github.com/usongon/ember/tree/v0.0.5.beta) from source, check out its tag and run `./scripts/build-dmg.sh` on a Mac with Rust and Xcode 26 or later. The DMG is written to `dist/`.
 
 ## License
 
