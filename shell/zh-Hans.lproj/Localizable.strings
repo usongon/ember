@@ -42,7 +42,7 @@
 "Edit" = "编辑";
 "Ember Settings" = "Ember 设置";
 "Ember menu bar" = "Ember 菜单栏";
-"Ember will stop keeping your Mac awake. Your settings will be kept so you can enable it again later." = "Ember 将停止保持唤醒。你的设置会保留，之后可以重新启用。";
+"Ember will stop keeping your Mac awake and opening at login. Your other settings will be kept." = "Ember 将停止保持唤醒，并关闭登录自启。其他设置会保留。";
 "Ember’s installation resources could not be found." = "找不到 Ember 安装资源。";
 "Enable background service…" = "启用后台服务…";
 "Enable or update Ember’s background service to connect a tool." = "启用或更新 Ember 后台服务后即可接入。";
@@ -130,3 +130,9 @@
 "launchd has not started %@." = "launchd 尚未运行 %@。";
 "macOS manages sleep" = "休眠由 macOS 管理";
 "sec" = "秒";
+"Open Ember at login" = "登录时打开 Ember";
+"This opens the menu bar app. The background service starts separately." = "仅打开菜单栏应用。后台服务会独立自动启动。";
+"Move Ember to Applications to open it at login." = "请先将 Ember 移到“应用程序”，再开启登录自启。";
+"Allow Ember in Login Items…" = "前往“登录项”允许 Ember…";
+"Remove Login Item" = "移除登录项";
+"Couldn’t update the login item. %@" = "无法更新登录项。%@";

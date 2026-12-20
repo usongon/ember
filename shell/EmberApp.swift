@@ -1,6 +1,7 @@
 import AppKit
 import IOKit.ps
 import SwiftUI
+import ServiceManagement
 
 @MainActor
 final class Model: ObservableObject {
@@ -11,6 +12,7 @@ final class Model: ObservableObject {
     @Published var message = ""
     @Published var reviewCodex = false
 
+    let loginItem = LoginItem()
     private var menuOpen = false
     private var fetching = false
     private var inspecting = false
@@ -43,11 +45,7 @@ final class Model: ObservableObject {
         service = state
         checking = false
         // Opening a disk image for inspection must not update the installed copy.
-        let applications = FileManager.default.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask])
-        let installedApp = applications.contains {
-            Bundle.main.bundleURL.resolvingSymlinksInPath().path.hasPrefix($0.resolvingSymlinksInPath().path + "/")
-        }
-        if state == .needsUpdate && installedApp {
+        if state == .needsUpdate && loginItem.installed {
             changeService()
         } else {
             refresh(force: true)
@@ -136,20 +134,19 @@ final class Model: ObservableObject {
             message = service == .absent ? L("Enabling background service…") : L("Updating or repairing background service…")
         }
         Task {
-            let (state, result) = await Task.detached { () -> (EmberService.State, String) in
-                let text: String
+            let failure = await Task.detached { () -> String? in
                 do {
                     if remove { try EmberService.uninstall() } else { try EmberService.install() }
-                    text = remove ? L("Background service removed. Your settings were kept.") : ""
+                    return nil
                 } catch EmberService.Failure.cancelled {
-                    text = remove ? L("Removal canceled.") : L("Authorization canceled. You can try again later.")
+                    return remove ? L("Removal canceled.") : L("Authorization canceled. You can try again later.")
                 } catch {
-                    text = error.localizedDescription
+                    return error.localizedDescription
                 }
-                return (EmberService.inspect(), text)
             }.value
-            service = state
-            message = result
+            if remove && failure == nil { await loginItem.setEnabled(false) }
+            service = await Task.detached { EmberService.inspect() }.value
+            message = failure ?? (remove ? L("Background service removed. Your settings were kept.") : "")
             busy = false
             checking = false
             refresh(force: true)
@@ -430,6 +427,13 @@ private struct SettingsWindowFocus: NSViewControllerRepresentable {
 
 struct SettingsView: View {
     @ObservedObject var model: Model
+    @ObservedObject private var login: LoginItem
+
+    init(model: Model) {
+        self.model = model
+        self.login = model.loginItem
+    }
+
     @StateObject private var settings = SettingsModel()
     @State private var toolsExpanded = false
     @State private var eventsExpanded = false
@@ -488,8 +492,35 @@ struct SettingsView: View {
         }
     }
 
+    private var loginRow: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            switchRow(L("Open Ember at login"), value: Binding(
+                get: { login.status == .enabled },
+                set: { value in Task { await login.setEnabled(value) } }
+            ))
+            .disabled(!login.canToggle)
+            .help(L("This opens the menu bar app. The background service starts separately."))
+
+            switch login.status {
+            case nil:
+                Text(L("Move Ember to Applications to open it at login."))
+                    .font(.callout).foregroundStyle(.secondary)
+            case .requiresApproval:
+                HStack {
+                    Button(L("Allow Ember in Login Items…")) { SMAppService.openSystemSettingsLoginItems() }
+                    Button(L("Remove Login Item")) { Task { await login.setEnabled(false) } }
+                }
+            default: EmptyView()
+            }
+            if !login.error.isEmpty { Text(login.error).foregroundStyle(.secondary) }
+        }
+        .disabled(model.busy || login.updating)
+    }
+
     private var preferences: some View {
         VStack(alignment: .leading, spacing: 12) {
+            loginRow
+            Divider()
             if settings.saved != nil {
                 if model.portable {
                     switchRow(L("Keep running with the lid closed"), value: $settings.draft.withLidClosed)
@@ -594,7 +625,7 @@ struct SettingsView: View {
                     Menu(L("Background service")) {
                         Button(L("Remove background service…"), role: .destructive) { confirmRemoval = true }
                     }
-                    .menuStyle(.borderlessButton).fixedSize().disabled(model.busy)
+                    .menuStyle(.borderlessButton).fixedSize().disabled(model.busy || login.updating)
                 }
                 Spacer()
                 Button(L("Save settings")) { Task { await settings.save() } }
@@ -604,6 +635,10 @@ struct SettingsView: View {
         .frame(width: 416)
         .fixedSize(horizontal: false, vertical: true)
         .background(SettingsWindowFocus().frame(width: 0, height: 0).accessibilityHidden(true))
+        .onAppear { login.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            login.refresh()
+        }
         .task { await settings.load() }
         .task(id: eventsExpanded) {
             if eventsExpanded { await settings.observeCodexApprovals() }
@@ -611,6 +646,6 @@ struct SettingsView: View {
         .alert(L("Remove background service?"), isPresented: $confirmRemoval) {
             Button(L("Cancel"), role: .cancel) {}
             Button(L("Remove"), role: .destructive) { model.changeService(remove: true) }
-        } message: { Text(L("Ember will stop keeping your Mac awake. Your settings will be kept so you can enable it again later.")) }
+        } message: { Text(L("Ember will stop keeping your Mac awake and opening at login. Your other settings will be kept.")) }
     }
 }

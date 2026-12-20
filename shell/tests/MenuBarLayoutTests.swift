@@ -1,5 +1,19 @@
 import AppKit
 import SwiftUI
+import ServiceManagement
+
+private final class TestLoginService: LoginItemService {
+    var status = SMAppService.Status.notRegistered
+    var fail = false
+    func register() throws {
+        if fail { throw CocoaError(.fileWriteNoPermission) }
+        status = .enabled
+    }
+    func unregister() async throws {
+        if fail { throw CocoaError(.fileWriteNoPermission) }
+        status = .notRegistered
+    }
+}
 
 // Stand in for the installer so this process cannot touch the installed services.
 enum EmberService {
@@ -256,7 +270,35 @@ private final class ClickProbe: NSView {
         print("Settings model integration checks passed")
     }
 
+    private func checkLoginItem() async {
+        let service = TestLoginService()
+        let disk = LoginItem(service: service, bundle: URL(fileURLWithPath: "/Volumes/Ember/Ember.app"))
+        await disk.setEnabled(true)
+        require(disk.status == nil && service.status == .notRegistered, "disk images cannot register")
+        let login = LoginItem(service: service, bundle: URL(fileURLWithPath: "/Applications/Ember.app"))
+        service.status = .notFound
+        login.refresh()
+        require(login.canToggle, "a fresh install can start without a login item record")
+        await login.setEnabled(true)
+        require(login.status == .enabled, "login item was not enabled")
+        service.status = .requiresApproval
+        login.refresh()
+        require(login.status == .requiresApproval, "system changes must refresh the login item")
+        service.fail = true
+        await login.setEnabled(false)
+        require(login.status == .requiresApproval && !login.error.isEmpty, "failed removal was hidden")
+        service.fail = false
+        await login.setEnabled(false)
+        require(login.status == .notRegistered && login.error.isEmpty, "pending registration not removed")
+        service.fail = true
+        await login.setEnabled(true)
+        require(login.status == .notRegistered && !login.error.isEmpty, "failed registration shown as enabled")
+        require(L("Open Ember at login") == (EmberLocalization.language == "zh-Hans" ? "登录时打开 Ember" : "Open Ember at login"), "login item localization")
+        print("Login item checks passed")
+    }
+
     func run() async {
+        await checkLoginItem()
         let watchdog = Timer(timeInterval: 30, repeats: false) { _ in print("FAIL: menu test timed out"); exit(1) }
         RunLoop.main.add(watchdog, forMode: .common)
         NotificationCenter.default.addObserver(self, selector: #selector(panelShown(_:)), name: NSPopover.didShowNotification, object: nil)

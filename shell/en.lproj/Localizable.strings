@@ -42,7 +42,7 @@
 "Edit" = "Edit";
 "Ember Settings" = "Ember Settings";
 "Ember menu bar" = "Ember menu bar";
-"Ember will stop keeping your Mac awake. Your settings will be kept so you can enable it again later." = "Ember will stop keeping your Mac awake. Your settings will be kept so you can enable it again later.";
+"Ember will stop keeping your Mac awake and opening at login. Your other settings will be kept." = "Ember will stop keeping your Mac awake and opening at login. Your other settings will be kept.";
 "Ember’s installation resources could not be found." = "Ember’s installation resources could not be found.";
 "Enable background service…" = "Enable background service…";
 "Enable or update Ember’s background service to connect a tool." = "Enable or update Ember’s background service to connect a tool.";
@@ -130,3 +130,9 @@
 "launchd has not started %@." = "launchd has not started %@.";
 "macOS manages sleep" = "macOS manages sleep";
 "sec" = "sec";
+"Open Ember at login" = "Open Ember at login";
+"This opens the menu bar app. The background service starts separately." = "This opens the menu bar app. The background service starts separately.";
+"Move Ember to Applications to open it at login." = "Move Ember to Applications to open it at login.";
+"Allow Ember in Login Items…" = "Allow Ember in Login Items…";
+"Remove Login Item" = "Remove Login Item";
+"Couldn’t update the login item. %@" = "Couldn’t update the login item. %@";

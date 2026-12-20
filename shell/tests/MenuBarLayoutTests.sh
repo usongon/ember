@@ -42,7 +42,7 @@ esac
 CLI
 chmod +x "$app/Resources/bin/ember"
 swiftc -parse-as-library -target arm64-apple-macosx13.0 \
-  shell/EmberLocalization.swift shell/EmberApp.swift shell/EmberMenuBar.swift shell/EmberState.swift shell/tests/MenuBarLayoutTests.swift \
+  shell/EmberLocalization.swift shell/EmberLoginItem.swift shell/EmberApp.swift shell/EmberMenuBar.swift shell/EmberState.swift shell/tests/MenuBarLayoutTests.swift \
   -o "$app/MacOS/LayoutTests"
 for language in en zh-Hans; do
     HOME="$app/Resources/test-home" CFFIXED_USER_HOME="$app/Resources/test-home" \

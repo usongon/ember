@@ -79,7 +79,7 @@ test -s "$APP/Contents/Resources/Ember.icns"
   printf 'static let daemonCDHash = "%s"\n}\n' "$daemon_cdhash"
 } > "$STAGE/EmberPayload.swift"
 swiftc -parse-as-library -O shell/*.swift "$STAGE/EmberPayload.swift" \
-  -o "$APP/Contents/MacOS/Ember" -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit
+  -o "$APP/Contents/MacOS/Ember" -target arm64-apple-macosx13.0 -framework SwiftUI -framework AppKit -framework ServiceManagement
 strip -x "$APP/Contents/MacOS/Ember"
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
