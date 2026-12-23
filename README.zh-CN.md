@@ -1,5 +1,7 @@
 # Ember
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Ember 是个 Mac 菜单栏小工具。你让 Codex 或 Claude Code 跑长任务时，只要 Ember 检测到它还在工作，就会让 Mac 保持唤醒。你可以离开键盘，让任务接着跑。等任务结束，Mac 什么时候休眠，照常由系统决定。
 
 **[下载 Ember 0.0.5.beta](https://github.com/usongon/ember/releases/download/v0.0.5.beta/Ember-0.0.5.beta.dmg)** · 适用于 Apple 芯片、macOS 13 或更高版本 · [English](README.md)
@@ -81,6 +83,6 @@ ember integrate codex --remove     # 移除 Codex 的接入
 
 ## 许可
 
-你可以自己用，也可以在公司内部用。商业分发等用途请参阅 [FSL-1.1-ALv2 许可](LICENSE)。每个版本发布满两年后转为 Apache 2.0。
+当前源码版本采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)。第 2 条将 Anthropic 及该条款界定的相关方排除在授权范围之外。独立第三方可依许可条款使用本软件，包括商业用途。第三方组件保留各自的许可，先前发布的版本继续适用各自原有的许可条款。
 
 Crafted by usong

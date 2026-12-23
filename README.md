@@ -1,5 +1,7 @@
 # Ember — keep your Mac awake while AI coding agents work
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Ember is a macOS menu bar app for long-running Claude Code and OpenAI Codex tasks. Start a job and step away. Ember detects activity from your coding tools, keeps your Mac awake while they work, and releases its hold when the work ends. On a MacBook, you can also let a job continue with the lid closed.
 
 **[Download Ember for Apple silicon](https://github.com/usongon/ember/releases/download/v0.0.5.beta/Ember-0.0.5.beta.dmg)** · macOS 13 or later · [Release notes](https://github.com/usongon/ember/releases/tag/v0.0.5.beta) · [简体中文](README.zh-CN.md)
@@ -79,6 +81,6 @@ Custom detection rules live in `~/Library/Application Support/ember/config.toml`
 
 ## License
 
-Personal and internal business use are permitted. Each version becomes available under Apache 2.0 two years after publication. [FSL-1.1-ALv2 license](LICENSE)
+This version of the source code is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic and the related parties defined there. Independent third parties may use the software, including commercially, subject to the license terms. Third-party components retain their own licenses, and previously released versions remain under their original license terms.
 
 Crafted by usong

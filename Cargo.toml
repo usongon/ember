@@ -6,7 +6,7 @@ members = ["crates/ember-proto", "crates/emberd", "crates/ember-helper"]
 version = "0.0.5"
 edition = "2024"
 authors = ["usong <zdhuntero@gmail.com>"]
-license = "FSL-1.1-ALv2"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 ember-proto = { path = "crates/ember-proto" }
